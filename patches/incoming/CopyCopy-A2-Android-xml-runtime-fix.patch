@@ -1,0 +1,15 @@
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt
+--- a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt
+@@ -746,7 +746,10 @@ class LocalBookParser {
+     private fun parseXml(bytes: ByteArray): org.w3c.dom.Document {
+         val factory = DocumentBuilderFactory.newInstance().apply {
+             isNamespaceAware = true
+-            isXIncludeAware = false
++            // Android's built-in DocumentBuilderFactory throws from setXIncludeAware(),
++            // even when disabling the feature. Other mandatory XML hardening flags below
++            // remain enabled; XInclude is not required by our EPUB/DOCX parsers.
++            runCatching { isXIncludeAware = false }
+             isExpandEntityReferences = false
+             setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+             setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
