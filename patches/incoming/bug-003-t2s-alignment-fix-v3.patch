@@ -1,0 +1,51 @@
+diff --git a/app/src/main/java/com/purecopy/reader/core/text/ChineseConverter.kt b/app/src/main/java/com/purecopy/reader/core/text/ChineseConverter.kt
+--- a/app/src/main/java/com/purecopy/reader/core/text/ChineseConverter.kt
++++ b/app/src/main/java/com/purecopy/reader/core/text/ChineseConverter.kt
+@@ -1,9 +1,15 @@
+     private val charMap: Map<Char, Char> by lazy {
+         val map = HashMap<Char, Char>(TRADITIONAL_CHARS.length * 2)
+-        val count = minOf(TRADITIONAL_CHARS.length, SIMPLIFIED_CHARS.length)
+-        for (i in 0 until count) {
++        require(SIMPLIFIED_CHARS.getOrNull(802) == '纮' && SIMPLIFIED_CHARS.getOrNull(1694) == '值') {
++            "Unexpected simplified character table layout"
++        }
++        val alignedSimplifiedChars = SIMPLIFIED_CHARS.removeRange(1694, 1695).removeRange(802, 803)
++        require(TRADITIONAL_CHARS.length == alignedSimplifiedChars.length) {
++            "TRADITIONAL_CHARS and SIMPLIFIED_CHARS must have the same length after alignment"
++        }
++        for (i in TRADITIONAL_CHARS.indices) {
+             val t = TRADITIONAL_CHARS[i]
+-            val s = SIMPLIFIED_CHARS[i]
++            val s = alignedSimplifiedChars[i]
+             if (t != s) map[t] = s
+         }
+         // High-frequency overrides that require unambiguous traditional->simplified forms
+diff --git a/app/src/test/java/com/purecopy/reader/ChineseConverterAlignmentTest.kt b/app/src/test/java/com/purecopy/reader/ChineseConverterAlignmentTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/ChineseConverterAlignmentTest.kt
+@@ -0,0 +1,22 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.core.text.ChineseConverter
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class ChineseConverterAlignmentTest {
++
++    @Test
++    fun keepsMappingsAlignedAfterTheFirstStrayEntry() {
++        assertEquals(
++            "纱纸级纷纭素纺索紧紫",
++            ChineseConverter.toSimplified("紗紙級紛紜素紡索緊紫")
++        )
++    }
++
++    @Test
++    fun keepsMappingsAlignedAfterTheSecondStrayEntry() {
++        assertEquals(
++            "阈阌阒板暗闱阔阕阑阇阗",
++            ChineseConverter.toSimplified("閾閿闃闆闇闈闊闋闌闍闐")
++        )
++    }
++}
