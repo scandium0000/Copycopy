@@ -1,0 +1,132 @@
+name: Apply reviewed patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: Branch to update
+        required: true
+        default: feature/fork-foundation
+        type: string
+      patch_file:
+        description: Patch file already committed under patches/incoming/
+        required: true
+        default: patches/incoming/novel-scroll-progress.patch
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-patch-${{ inputs.target_branch }}
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Validate inputs
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          PATCH_FILE: ${{ inputs.patch_file }}
+        run: |
+          set -euo pipefail
+          git check-ref-format --branch "$TARGET_BRANCH"
+          case "$PATCH_FILE" in
+            patches/incoming/*.patch) ;;
+            *) echo "Patch must be under patches/incoming/ and end in .patch" >&2; exit 1 ;;
+          esac
+          case "$PATCH_FILE" in
+            *".."*) echo "Path traversal is not allowed" >&2; exit 1 ;;
+          esac
+
+      - name: Checkout target branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_branch }}
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Apply patch and check allowed paths
+        env:
+          PATCH_FILE: ${{ inputs.patch_file }}
+        run: |
+          set -euo pipefail
+          test -f "$PATCH_FILE"
+          git apply --check "$PATCH_FILE"
+          git apply "$PATCH_FILE"
+          git diff --check
+          git add -A
+
+          changed_files="$(git diff --cached --name-only)"
+          if [ -z "$changed_files" ]; then
+            echo "Patch produced no staged changes."
+            exit 1
+          fi
+
+          while IFS= read -r changed_file; do
+            case "$changed_file" in
+              app/src/main/java/com/purecopy/reader/core/database/*|\
+              app/src/main/java/com/purecopy/reader/core/di/*|\
+              app/src/main/java/com/purecopy/reader/data/repository/*|\
+              app/src/main/java/com/purecopy/reader/feature/reader/novel/*|\
+              app/src/test/java/com/purecopy/reader/*|\
+              docs/extension/*)
+                ;;
+              *)
+                echo "Patch attempted to change a disallowed path: $changed_file" >&2
+                exit 1
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          git diff --cached --check
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Run Android lint
+        run: ./gradlew lintDebug --stacktrace
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CopyCopy-scroll-fix-${{ github.sha }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Commit and push verified patch
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "fix: persist novel scroll reading position"
+          git push origin "HEAD:${TARGET_BRANCH}"
