@@ -148,6 +148,9 @@ jobs:
               app/src/main/java/com/purecopy/reader/feature/reader/novel/*|\
               app/src/main/java/com/purecopy/reader/feature/reader/manga/*|\
               app/src/test/java/com/purecopy/reader/*|\
+              app/src/androidTest/java/com/purecopy/reader/core/database/*|\
+              app/build.gradle.kts|\
+              gradle/libs.versions.toml|\
               docs/extension/*)
                 ;;
               *)
@@ -162,6 +165,9 @@ jobs:
 
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
+
+      - name: Compile Android instrumentation tests
+        run: ./gradlew compileDebugAndroidTestKotlin --stacktrace
 
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
@@ -187,7 +193,7 @@ jobs:
           set -euo pipefail
 
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+users.noreply.github.com"
 
           git commit -m "fix: apply reviewed patch"
           git push origin "HEAD:${TARGET_BRANCH}"
