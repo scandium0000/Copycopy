@@ -1,3 +1,4 @@
+
 name: Apply reviewed patch
 
 on:
@@ -145,6 +146,7 @@ jobs:
             case "$changed_file" in
               app/src/main/java/com/purecopy/reader/core/database/*|\
               app/src/main/java/com/purecopy/reader/core/di/*|\
+              app/src/main/java/com/purecopy/reader/core/reader/*|\
               app/src/main/java/com/purecopy/reader/data/repository/*|\
               app/src/main/java/com/purecopy/reader/feature/reader/novel/*|\
               app/src/test/java/com/purecopy/reader/*|\
@@ -191,3 +193,4 @@ jobs:
 
           git commit -m "fix: persist novel scroll reading position"
           git push origin "HEAD:${TARGET_BRANCH}"
+          
