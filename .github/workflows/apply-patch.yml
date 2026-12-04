@@ -11,7 +11,7 @@ on:
       patch_file:
         description: Patch file already committed under patches/incoming/
         required: true
-        default: patches/incoming/novel-scroll-progress.patch
+        default: patches/incoming/novel-scroll-progress-code-only-v5.patch
         type: string
 
 permissions:
@@ -76,26 +76,96 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Apply patch and check allowed paths
+      - name: Diagnose and apply patch
         env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
           PATCH_FILE: ${{ inputs.patch_file }}
         run: |
           set -euo pipefail
 
-          test -f "$PATCH_FILE"
+          echo "======================================"
+          echo "PATCH DIAGNOSTICS"
+          echo "======================================"
 
-          git apply --check "$PATCH_FILE"
-          git apply "$PATCH_FILE"
+          echo "TARGET_BRANCH=$TARGET_BRANCH"
+          echo "PATCH_FILE=$PATCH_FILE"
+
+          if [ ! -f "$PATCH_FILE" ]; then
+            echo "ERROR: Patch file does not exist."
+            echo "Available patch files:"
+            find patches/incoming -maxdepth 1 -type f -print
+            exit 1
+          fi
+
+          echo ""
+          echo "===== CHECKED OUT BRANCH ====="
+          git branch --show-current
+          git rev-parse HEAD
+
+          echo ""
+          echo "===== GIT STATUS ====="
+          git status --short
+
+          echo ""
+          echo "===== PATCH FILE INFORMATION ====="
+          ls -l "$PATCH_FILE"
+          wc -l "$PATCH_FILE"
+          sha256sum "$PATCH_FILE"
+
+          echo ""
+          echo "===== SOURCE FILE INFORMATION ====="
+          SOURCE_FILE="app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt"
+
+          if [ ! -f "$SOURCE_FILE" ]; then
+            echo "ERROR: Source file does not exist."
+            exit 1
+          fi
+
+          sha256sum "$SOURCE_FILE"
+
+          echo ""
+          echo "===== SOURCE LINES 168-194 ====="
+          nl -ba "$SOURCE_FILE" | sed -n '168,194p'
+
+          echo ""
+          echo "===== PATCH HUNK AROUND onCharOffsetChanged ====="
+          grep -n -A45 -B5 'onCharOffsetChanged' "$PATCH_FILE" || true
+
+          echo ""
+          echo "===== PATCH FILE VALIDATION ====="
+          git apply --stat "$PATCH_FILE"
+          git apply --numstat "$PATCH_FILE"
+
+          echo ""
+          echo "===== VERBOSE PATCH CHECK ====="
+
+          if ! git apply --check --verbose "$PATCH_FILE"; then
+            echo ""
+            echo "ERROR: git apply --check failed."
+            echo "No source changes have been applied."
+            exit 1
+          fi
+
+          echo ""
+          echo "===== APPLY PATCH ====="
+          git apply --verbose "$PATCH_FILE"
+
+          echo ""
+          echo "===== CHECK PATCH WHITESPACE ====="
           git diff --check
 
+          echo ""
+          echo "===== VERIFY CHANGED FILES ====="
           git add -A
 
           changed_files="$(git diff --cached --name-only)"
 
           if [ -z "$changed_files" ]; then
-            echo "Patch produced no staged changes."
+            echo "ERROR: Patch produced no staged changes."
             exit 1
           fi
+
+          echo "$changed_files"
 
           while IFS= read -r changed_file; do
             case "$changed_file" in
@@ -107,13 +177,17 @@ jobs:
               docs/extension/*)
                 ;;
               *)
-                echo "Patch attempted to change a disallowed path: $changed_file" >&2
+                echo "ERROR: Patch attempted to change a disallowed path:"
+                echo "$changed_file"
                 exit 1
                 ;;
             esac
           done <<< "$changed_files"
 
           git diff --cached --check
+
+          echo ""
+          echo "===== PATCH APPLIED SUCCESSFULLY ====="
 
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
