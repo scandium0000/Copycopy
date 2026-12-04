@@ -1,0 +1,1747 @@
+diff --git a/app/src/main/java/com/purecopy/reader/PureCopyApp.kt b/app/src/main/java/com/purecopy/reader/PureCopyApp.kt
+index 686bb49..f444467 100644
+--- a/app/src/main/java/com/purecopy/reader/PureCopyApp.kt
++++ b/app/src/main/java/com/purecopy/reader/PureCopyApp.kt
+@@ -32,9 +32,11 @@ class PureCopyApp : Application(), Configuration.Provider, SingletonImageLoader.
+     @Inject
+     lateinit var localBookImportRecovery: LocalBookImportRecovery
+ 
++    private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++
+     override fun onCreate() {
+         super.onCreate()
+-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
++        applicationScope.launch {
+             runCatching { localBookImportRecovery.recover() }
+         }
+     }
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt
+index d2e2a0c..44c4113 100644
+--- a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt
+@@ -10,6 +10,7 @@ import androidx.work.BackoffPolicy
+ import androidx.work.Data
+ import androidx.work.ExistingWorkPolicy
+ import androidx.work.OneTimeWorkRequestBuilder
++import com.purecopy.reader.data.repository.local.parser.LocalBookParseWorker
+ import androidx.work.WorkManager
+ import com.purecopy.reader.core.database.LocalBookEntity
+ import com.purecopy.reader.core.database.LocalImportJobEntity
+@@ -126,7 +127,7 @@ class LocalBookImportManager @Inject constructor(
+     suspend fun recoverPendingJobs() {
+         val jobDao = database.localImportJobDao()
+         for (job in jobDao.getRecoverableJobs()) {
+-            // Parsing is resumed by the parser worker added in A2.2, not by this copy worker.
++            // The import + parser chain is persisted by WorkManager; do not enqueue a second copy.
+             if (job.status == LocalBookImportState.JOB_PARSING) continue
+             val uri = runCatching { Uri.parse(job.sourceUri) }.getOrNull()
+             val book = database.localBookDao().getById(job.bookId)
+@@ -179,11 +180,16 @@ class LocalBookImportManager @Inject constructor(
+             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15L, TimeUnit.SECONDS)
+             .addTag(LocalBookImportState.uniqueWorkName(jobId))
+             .build()
+-        workManager.enqueueUniqueWork(
++        val parseRequest = OneTimeWorkRequestBuilder<LocalBookParseWorker>()
++            .setInputData(Data.Builder().putString(LocalBookParseWorker.KEY_JOB_ID, jobId).build())
++            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15L, TimeUnit.SECONDS)
++            .addTag("local-book-parse:$jobId")
++            .build()
++        workManager.beginUniqueWork(
+             LocalBookImportState.uniqueWorkName(jobId),
+             ExistingWorkPolicy.KEEP,
+             request,
+-        )
++        ).then(parseRequest).enqueue()
+     }
+ 
+     private fun queryMetadata(uri: Uri): SourceMetadata {
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportState.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportState.kt
+index a4c7ee0..4d6d87f 100644
+--- a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportState.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportState.kt
+@@ -12,6 +12,8 @@ object LocalBookImportState {
+     const val STAGE_QUEUED = "QUEUED"
+     const val STAGE_COPYING = "COPYING"
+     const val STAGE_IMPORTED = "IMPORTED"
++    const val STAGE_PARSING = "PARSING"
++    const val STAGE_READY = "READY"
+     const val STAGE_FAILED = "FAILED"
+ 
+     const val PARSE_PENDING = "PENDING"
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportWorker.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportWorker.kt
+index 0e79abc..ea8b060 100644
+--- a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportWorker.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportWorker.kt
+@@ -156,8 +156,8 @@ class LocalBookImportWorker @AssistedInject constructor(
+                     jobDao.updateProgress(
+                         jobId = job.jobId,
+                         sourceUri = "",
+-                        status = LocalBookImportState.JOB_COMPLETED,
+-                        stage = LocalBookImportState.STAGE_IMPORTED,
++                        status = LocalBookImportState.JOB_PARSING,
++                        stage = LocalBookImportState.STAGE_PARSING,
+                         bytesCopied = stored.sizeBytes,
+                         totalBytes = stored.sizeBytes,
+                         errorCode = "",
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookContentStore.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookContentStore.kt
+new file mode 100644
+index 0000000..e93b894
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookContentStore.kt
+@@ -0,0 +1,188 @@
++package com.purecopy.reader.data.repository.local.parser
++
++import com.purecopy.reader.core.database.LocalAssetEntity
++import java.io.File
++import java.io.FileOutputStream
++import java.io.InputStream
++import java.nio.file.AtomicMoveNotSupportedException
++import java.nio.file.Files
++import java.nio.file.StandardCopyOption
++import java.security.MessageDigest
++
++/** Owns versioned parsed content beneath the app-private filesDir/library directory. */
++class LocalBookContentStore(private val libraryRoot: File) {
++
++    fun writeChapterJson(
++        bookId: String,
++        parserVersion: Int,
++        chapterId: String,
++        json: String,
++    ): String {
++        requireSafeBookId(bookId)
++        require(parserVersion > 0) { "parserVersion must be positive" }
++        require(CHAPTER_ID.matches(chapterId)) { "Invalid chapter id" }
++        val bookDirectory = bookDirectory(bookId)
++        val directory = ensureDirectory(File(bookDirectory, "content/v$parserVersion/chapters"))
++        ensureInside(bookDirectory, directory)
++        val target = File(directory, "$chapterId.json")
++        val temporary = File(directory, "$chapterId.json.part")
++        ensureInside(directory, target)
++        temporary.delete()
++        try {
++            FileOutputStream(temporary, false).use { output ->
++                output.write(json.toByteArray(Charsets.UTF_8))
++                output.fd.sync()
++            }
++            publishAtomically(temporary, target)
++        } catch (error: Throwable) {
++            temporary.delete()
++            throw error
++        }
++        return relativePath(target)
++    }
++
++    fun storeAsset(
++        bookId: String,
++        parserVersion: Int,
++        assetId: String,
++        extension: String,
++        mimeType: String,
++        source: InputStream,
++        maxBytes: Long = DEFAULT_MAX_ASSET_BYTES,
++    ): LocalAssetEntity {
++        requireSafeBookId(bookId)
++        require(parserVersion > 0) { "parserVersion must be positive" }
++        require(ASSET_ID.matches(assetId)) { "Invalid asset id" }
++        val safeExtension = extension.lowercase().removePrefix(".")
++        require(EXTENSION.matches(safeExtension)) { "Invalid asset extension" }
++        require(maxBytes > 0L) { "maxBytes must be positive" }
++
++        val bookDirectory = bookDirectory(bookId)
++        val directory = ensureDirectory(File(bookDirectory, "content/v$parserVersion/assets"))
++        ensureInside(bookDirectory, directory)
++        val target = File(directory, "$assetId.$safeExtension")
++        val temporary = File(directory, "$assetId.$safeExtension.part")
++        ensureInside(directory, target)
++        if (target.exists()) throw IllegalStateException("Asset destination already exists")
++        temporary.delete()
++
++        val digest = MessageDigest.getInstance("SHA-256")
++        var size = 0L
++        try {
++            source.use { input ->
++                FileOutputStream(temporary, false).use { output ->
++                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
++                    while (true) {
++                        val count = input.read(buffer)
++                        if (count < 0) break
++                        if (count == 0) continue
++                        size += count.toLong()
++                        if (size > maxBytes) throw IllegalArgumentException("Archive asset exceeds the allowed size")
++                        output.write(buffer, 0, count)
++                        digest.update(buffer, 0, count)
++                    }
++                    output.fd.sync()
++                }
++            }
++            if (size <= 0L) throw IllegalArgumentException("Archive asset is empty")
++            publishAtomically(temporary, target)
++        } catch (error: Throwable) {
++            temporary.delete()
++            throw error
++        }
++
++        return LocalAssetEntity(
++            bookId = bookId,
++            assetId = assetId,
++            storageRelativePath = relativePath(target),
++            mimeType = mimeType,
++            sizeBytes = size,
++            sha256 = digest.digest().toHexString(),
++        )
++    }
++
++    fun resolve(relativePath: String): File {
++        require(relativePath.startsWith(STORAGE_PREFIX)) { "Path is not a local-library relative path" }
++        require(!relativePath.startsWith('/') && !relativePath.contains('\\')) { "Invalid relative path" }
++        val libraryRelativePath = relativePath.removePrefix(STORAGE_PREFIX)
++        val segments = libraryRelativePath.split('/')
++        require(segments.none { it.isBlank() || it == "." || it == ".." }) { "Invalid relative path" }
++        val target = File(libraryRoot.canonicalFile, libraryRelativePath).canonicalFile
++        ensureInside(libraryRoot.canonicalFile, target)
++        return target
++    }
++
++    fun deleteVersion(bookId: String, parserVersion: Int): Boolean {
++        requireSafeBookId(bookId)
++        require(parserVersion > 0)
++        val book = bookDirectory(bookId)
++        val version = File(book, "content/v$parserVersion").canonicalFile
++        ensureInside(book, version)
++        if (!version.exists()) return true
++        return version.deleteRecursively()
++    }
++
++    fun deleteBook(bookId: String): Boolean {
++        val directory = bookDirectory(bookId)
++        if (!directory.exists()) return true
++        return directory.deleteRecursively()
++    }
++
++    private fun bookDirectory(bookId: String): File {
++        requireSafeBookId(bookId)
++        val root = ensureDirectory(libraryRoot.canonicalFile)
++        val book = File(root, bookId).canonicalFile
++        ensureInside(root, book)
++        return ensureDirectory(book)
++    }
++
++    private fun ensureDirectory(directory: File): File {
++        if (directory.exists()) {
++            require(directory.isDirectory) { "Storage path is not a directory" }
++        } else {
++            require(directory.mkdirs()) { "Unable to create storage directory" }
++        }
++        return directory.canonicalFile
++    }
++
++    private fun relativePath(file: File): String {
++        val root = libraryRoot.canonicalFile
++        val target = file.canonicalFile
++        ensureInside(root, target)
++        return STORAGE_PREFIX + root.toPath().relativize(target.toPath()).toString().replace(File.separatorChar, '/')
++    }
++
++    private fun ensureInside(parent: File, child: File) {
++        val parentPath = parent.canonicalFile.toPath()
++        val childPath = child.canonicalFile.toPath()
++        require(childPath.startsWith(parentPath) && childPath != parentPath) {
++            "Refusing to access content outside the local library"
++        }
++    }
++
++    private fun publishAtomically(temporary: File, target: File) {
++        if (target.exists()) throw IllegalStateException("Content destination already exists")
++        try {
++            Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
++        } catch (_: AtomicMoveNotSupportedException) {
++            if (target.exists() || !temporary.renameTo(target)) {
++                throw IllegalStateException("Unable to publish local content")
++            }
++        }
++    }
++
++    private fun requireSafeBookId(bookId: String) {
++        require(BOOK_ID.matches(bookId)) { "Invalid book id" }
++    }
++
++    private fun ByteArray.toHexString(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
++
++    companion object {
++        private const val STORAGE_PREFIX = "library/"
++        const val DEFAULT_MAX_ASSET_BYTES = 64L * 1024L * 1024L
++        private val BOOK_ID = Regex("[A-Za-z0-9_-]{1,80}")
++        private val CHAPTER_ID = Regex("chapter-[0-9]{4,6}")
++        private val ASSET_ID = Regex("asset-[0-9]{4,6}")
++        private val EXTENSION = Regex("[a-z0-9]{1,8}")
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParseWorker.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParseWorker.kt
+new file mode 100644
+index 0000000..daced8d
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParseWorker.kt
+@@ -0,0 +1,264 @@
++package com.purecopy.reader.data.repository.local.parser
++
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.content.Context
++import android.content.pm.ServiceInfo
++import android.os.Build
++import androidx.core.app.NotificationCompat
++import androidx.hilt.work.HiltWorker
++import androidx.room.withTransaction
++import androidx.work.CoroutineWorker
++import androidx.work.ForegroundInfo
++import androidx.work.WorkerParameters
++import androidx.work.workDataOf
++import com.purecopy.reader.core.database.LocalChapterEntity
++import com.purecopy.reader.core.database.PureCopyDatabase
++import com.purecopy.reader.data.repository.local.LocalBookImportState
++import com.purecopy.reader.domain.model.NovelChapterContent
++import com.purecopy.reader.domain.model.MangaChapterContent
++import dagger.assisted.Assisted
++import dagger.assisted.AssistedInject
++import java.io.File
++import java.io.IOException
++import java.security.MessageDigest
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.encodeToString
++import kotlinx.serialization.json.Json
++
++class LocalBookParseException(val code: String, message: String) : IllegalStateException(message)
++
++/** Parses a copied original into reader-native chapter payloads and versioned private assets. */
++@HiltWorker
++class LocalBookParseWorker @AssistedInject constructor(
++    @Assisted appContext: Context,
++    @Assisted workerParameters: WorkerParameters,
++    private val database: PureCopyDatabase,
++    private val parser: LocalBookParser,
++    private val contentStore: LocalBookContentStore,
++) : CoroutineWorker(appContext, workerParameters) {
++
++    private val json = Json {
++        encodeDefaults = true
++        ignoreUnknownKeys = true
++    }
++
++    override suspend fun doWork(): Result {
++        val jobId = inputData.getString(KEY_JOB_ID) ?: return Result.failure()
++        val jobDao = database.localImportJobDao()
++        val bookDao = database.localBookDao()
++        val job = jobDao.getById(jobId) ?: return Result.success()
++        if (job.status == LocalBookImportState.JOB_COMPLETED) return Result.success()
++        if (job.status == LocalBookImportState.JOB_FAILED ||
++            job.status == LocalBookImportState.JOB_CANCELLED
++        ) return Result.failure()
++        if (job.status != LocalBookImportState.JOB_PARSING) return Result.retry()
++
++        val book = bookDao.getById(job.bookId) ?: run {
++            markFailed(jobId, job.bookId, "BOOK_ROW_MISSING", "本地书籍记录不存在")
++            return Result.failure()
++        }
++        val original = runCatching { contentStore.resolve(book.storageRelativePath) }.getOrNull()
++            ?.takeIf(File::isFile)
++            ?: run {
++                markFailed(jobId, book.bookId, "ORIGINAL_FILE_MISSING", "原始文件缺失，请重新导入")
++                return Result.failure()
++            }
++
++        val now = System.currentTimeMillis()
++        bookDao.updateParseStatus(book.bookId, LocalBookImportState.PARSE_PARSING, now)
++        jobDao.updateProgress(
++            jobId = jobId,
++            sourceUri = "",
++            status = LocalBookImportState.JOB_PARSING,
++            stage = LocalBookImportState.STAGE_PARSING,
++            bytesCopied = book.fileSizeBytes,
++            totalBytes = book.fileSizeBytes,
++            errorCode = "",
++            errorMessage = "",
++            updatedAt = now,
++        )
++        setForeground(foregroundInfo(job.sourceDisplayName, jobId, 0, 0))
++
++        return try {
++            // Remove any abandoned parser output from a previous attempt before rebuilding it.
++            val cleaned = withContext(Dispatchers.IO) {
++                contentStore.deleteVersion(book.bookId, book.parserVersion)
++            }
++            if (!cleaned) throw IOException("Unable to clean previous parser output")
++            verifyOriginalIntegrity(original, book.fileSizeBytes, book.sha256)
++            val result = withContext(Dispatchers.IO) { parser.parse(book, original) }
++            if (result.chapters.isEmpty()) throw IllegalArgumentException("No readable content was produced")
++
++            val entities = result.chapters.map { chapter ->
++                val payload = when (val value = chapter.payload) {
++                    is ParsedNovelPayload -> json.encodeToString<NovelChapterContent>(value.content)
++                    is ParsedMangaPayload -> json.encodeToString<MangaChapterContent>(value.content)
++                }
++                val relativePath = withContext(Dispatchers.IO) {
++                    contentStore.writeChapterJson(
++                        bookId = book.bookId,
++                        parserVersion = book.parserVersion,
++                        chapterId = chapter.chapterId,
++                        json = payload,
++                    )
++                }
++                LocalChapterEntity(
++                    bookId = book.bookId,
++                    chapterId = chapter.chapterId,
++                    title = chapter.title,
++                    orderIndex = chapter.orderIndex,
++                    contentRelativePath = relativePath,
++                    sourceCharLength = chapter.sourceCharLength,
++                )
++            }
++
++            val completedAt = System.currentTimeMillis()
++            database.withTransaction {
++                database.localChapterDao().deleteForBook(book.bookId)
++                database.localAssetDao().deleteForBook(book.bookId)
++                database.localChapterDao().upsertAll(entities)
++                if (result.assets.isNotEmpty()) database.localAssetDao().upsertAll(result.assets)
++                bookDao.upsert(
++                    book.copy(
++                        title = result.title.ifBlank { book.title },
++                        author = result.author,
++                        parseStatus = LocalBookImportState.PARSE_READY,
++                        updatedAt = completedAt,
++                    ),
++                )
++                jobDao.updateProgress(
++                    jobId = jobId,
++                    sourceUri = "",
++                    status = LocalBookImportState.JOB_COMPLETED,
++                    stage = LocalBookImportState.STAGE_READY,
++                    bytesCopied = book.fileSizeBytes,
++                    totalBytes = book.fileSizeBytes,
++                    errorCode = "",
++                    errorMessage = "",
++                    updatedAt = completedAt,
++                )
++            }
++            setProgress(
++                workDataOf(
++                    KEY_CHAPTER_COUNT to entities.size,
++                    KEY_ASSET_COUNT to result.assets.size,
++                    KEY_BOOK_ID to book.bookId,
++                ),
++            )
++            Result.success(workDataOf(KEY_BOOK_ID to book.bookId))
++        } catch (cancelled: CancellationException) {
++            throw cancelled
++        } catch (error: LocalBookParseException) {
++            cleanupAndFail(jobId, book.bookId, error.code, error.message ?: "原始文件校验失败")
++            Result.failure(workDataOf(KEY_ERROR_CODE to error.code))
++        } catch (error: IOException) {
++            if (runAttemptCount < MAX_RETRY_COUNT) {
++                Result.retry()
++            } else {
++                cleanupAndFail(jobId, book.bookId, "PARSE_IO_FAILED", "读取本地文件失败，请重新导入")
++                Result.failure(workDataOf(KEY_ERROR_CODE to "PARSE_IO_FAILED"))
++            }
++        } catch (error: Exception) {
++            val code = when (error) {
++                is UnsupportedOperationException -> "FORMAT_NOT_IMPLEMENTED"
++                is IllegalArgumentException -> "INVALID_OR_UNSAFE_DOCUMENT"
++                else -> "PARSE_FAILED"
++            }
++            cleanupAndFail(
++                jobId = jobId,
++                bookId = book.bookId,
++                code = code,
++                message = error.message?.take(180) ?: "无法解析该文件，请检查文件是否损坏",
++            )
++            Result.failure(workDataOf(KEY_ERROR_CODE to code))
++        }
++    }
++
++    private suspend fun verifyOriginalIntegrity(file: File, expectedSize: Long, expectedSha256: String) =
++        withContext(Dispatchers.IO) {
++            if (expectedSize <= 0L || !expectedSha256.matches(Regex("[0-9a-f]{64}"))) {
++                throw LocalBookParseException("ORIGINAL_INTEGRITY_FAILED", "原始文件校验信息无效")
++            }
++            val digest = MessageDigest.getInstance("SHA-256")
++            var size = 0L
++            file.inputStream().buffered().use { input ->
++                val buffer = ByteArray(64 * 1024)
++                while (true) {
++                    val count = input.read(buffer)
++                    if (count < 0) break
++                    if (count == 0) continue
++                    size += count.toLong()
++                    digest.update(buffer, 0, count)
++                }
++            }
++            val actualHash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
++            if (size != expectedSize || actualHash != expectedSha256) {
++                throw LocalBookParseException("ORIGINAL_INTEGRITY_FAILED", "原始文件完整性校验失败")
++            }
++        }
++
++    private suspend fun cleanupAndFail(jobId: String, bookId: String, code: String, message: String) {
++        withContext(Dispatchers.IO) {
++            runCatching { contentStore.deleteVersion(bookId, database.localBookDao().getById(bookId)?.parserVersion ?: 1) }
++        }
++        markFailed(jobId, bookId, code, message)
++    }
++
++    private suspend fun markFailed(jobId: String, bookId: String, code: String, message: String) {
++        val updatedAt = System.currentTimeMillis()
++        database.withTransaction {
++            database.localImportJobDao().updateProgress(
++                jobId = jobId,
++                sourceUri = "",
++                status = LocalBookImportState.JOB_FAILED,
++                stage = LocalBookImportState.STAGE_FAILED,
++                bytesCopied = 0L,
++                totalBytes = 0L,
++                errorCode = code,
++                errorMessage = message.take(240),
++                updatedAt = updatedAt,
++            )
++            database.localBookDao().updateParseStatus(
++                bookId,
++                LocalBookImportState.PARSE_FAILED,
++                updatedAt,
++            )
++        }
++    }
++
++    private fun foregroundInfo(title: String, jobId: String, progress: Int, max: Int): ForegroundInfo {
++        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            manager.createNotificationChannel(
++                NotificationChannel(NOTIFICATION_CHANNEL_ID, "本地文件导入", NotificationManager.IMPORTANCE_LOW),
++            )
++        }
++        val notification = NotificationCompat.Builder(applicationContext, NOTIFICATION_CHANNEL_ID)
++            .setSmallIcon(android.R.drawable.stat_sys_download)
++            .setContentTitle("正在解析：$title")
++            .setContentText("正在生成章节和阅读内容")
++            .setProgress(max, progress, true)
++            .setOngoing(true)
++            .setOnlyAlertOnce(true)
++            .build()
++        val id = jobId.hashCode().and(Int.MAX_VALUE).coerceAtLeast(1)
++        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            ForegroundInfo(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
++        } else {
++            ForegroundInfo(id, notification)
++        }
++    }
++
++    companion object {
++        const val KEY_JOB_ID = "local_book_job_id"
++        const val KEY_BOOK_ID = "local_book_id"
++        const val KEY_CHAPTER_COUNT = "chapter_count"
++        const val KEY_ASSET_COUNT = "asset_count"
++        const val KEY_ERROR_CODE = "error_code"
++        private const val MAX_RETRY_COUNT = 2
++        private const val NOTIFICATION_CHANNEL_ID = "local_book_import"
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt
+new file mode 100644
+index 0000000..583303e
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt
+@@ -0,0 +1,878 @@
++package com.purecopy.reader.data.repository.local.parser
++
++import com.purecopy.reader.core.database.LocalAssetEntity
++import com.purecopy.reader.core.database.LocalBookEntity
++import com.purecopy.reader.data.repository.local.LocalBookFormat
++import com.purecopy.reader.domain.model.MangaChapterContent
++import com.purecopy.reader.domain.model.MangaPage
++import com.purecopy.reader.domain.model.NovelBlock
++import com.purecopy.reader.domain.model.NovelChapterContent
++import org.w3c.dom.Element
++import org.w3c.dom.Node
++import org.w3c.dom.NodeList
++import org.xml.sax.InputSource
++import org.xml.sax.SAXParseException
++import org.xml.sax.helpers.DefaultHandler
++import java.io.ByteArrayInputStream
++import java.io.ByteArrayOutputStream
++import java.io.File
++import java.io.InputStream
++import java.net.URLDecoder
++import java.nio.ByteBuffer
++import java.nio.charset.CharacterCodingException
++import java.nio.charset.Charset
++import java.nio.charset.CodingErrorAction
++import java.nio.charset.StandardCharsets
++import java.text.Normalizer
++import java.util.Locale
++import java.util.zip.ZipEntry
++import java.util.zip.ZipFile
++import javax.xml.XMLConstants
++import javax.xml.parsers.DocumentBuilderFactory
++
++sealed interface ParsedChapterPayload
++
++data class ParsedNovelPayload(val content: NovelChapterContent) : ParsedChapterPayload
++
++data class ParsedMangaPayload(val content: MangaChapterContent) : ParsedChapterPayload
++
++data class ParsedLocalChapter(
++    val chapterId: String,
++    val title: String,
++    val orderIndex: Int,
++    val sourceCharLength: Int,
++    val payload: ParsedChapterPayload,
++)
++
++data class ParsedLocalBook(
++    val title: String,
++    val author: String,
++    val chapters: List<ParsedLocalChapter>,
++    val assets: List<LocalAssetEntity>,
++)
++
++/**
++ * Version-1 parser for text, Markdown, EPUB, DOCX and CBZ.
++ * PDF and Mobipocket-family parsing are intentionally deferred to the next parser milestone.
++ */
++class LocalBookParser(private val contentStore: LocalBookContentStore) {
++
++    fun parse(book: LocalBookEntity, originalFile: File): ParsedLocalBook {
++        require(originalFile.isFile) { "Original local-book file does not exist" }
++        require(originalFile.length() > 0L) { "Original local-book file is empty" }
++        require(book.parserVersion > 0) { "Invalid parser version" }
++        require(BOOK_ID.matches(book.bookId)) { "Invalid book id" }
++
++        val assets = LinkedHashMap<String, LocalAssetEntity>()
++        val parsed = when (runCatching { LocalBookFormat.valueOf(book.format) }.getOrElse { throw IllegalArgumentException("Unsupported book format") }) {
++            LocalBookFormat.TXT -> parsePlainText(book, decodeText(originalFile))
++            LocalBookFormat.MARKDOWN -> parseMarkdown(book, decodeText(originalFile))
++            LocalBookFormat.EPUB -> parseEpub(book, originalFile, assets)
++            LocalBookFormat.DOCX -> parseDocx(book, originalFile, assets)
++            LocalBookFormat.CBZ -> parseCbz(book, originalFile, assets)
++            LocalBookFormat.PDF, LocalBookFormat.MOBI ->
++                throw UnsupportedOperationException("${book.format} parsing is scheduled for parser milestone A2.3")
++        }
++        require(parsed.chapters.isNotEmpty()) { "No readable chapters were found" }
++        return parsed.copy(assets = assets.values.toList())
++    }
++
++    private fun parsePlainText(book: LocalBookEntity, source: String): ParsedLocalBook {
++        val normalized = normalizeText(source)
++        val segments = splitTextIntoChapters(normalized)
++        val chapters = segments.mapIndexed { index, segment ->
++            val lines = segment.text.lines().toMutableList()
++            val first = lines.firstOrNull()?.trim().orEmpty()
++            val title = first.takeIf(::isChapterHeading) ?: "第${index + 1}章"
++            if (first == title) lines.removeAt(0)
++            val body = lines.joinToString("\n").trim()
++            val blocks = textParagraphBlocks(body)
++            if (blocks.isEmpty()) throw IllegalArgumentException("Text document contains no readable paragraphs")
++            novelChapter(index, title, blocks)
++        }
++        return ParsedLocalBook(book.title.ifBlank { fileTitle(book.originalFileName) }, book.author, chapters, emptyList())
++    }
++
++    private fun parseMarkdown(book: LocalBookEntity, source: String): ParsedLocalBook {
++        val lines = normalizeText(source).lines()
++        val blocks = mutableListOf<NovelBlock>()
++        val sections = mutableListOf<Pair<String, Int>>()
++        val paragraph = StringBuilder()
++        var sourceOffset = 0
++        var sectionIndex = 0
++        var codeFence: String? = null
++
++        fun flushParagraph() {
++            val value = paragraph.toString().trim()
++            if (value.isNotEmpty()) {
++                blocks += NovelBlock.Paragraph(value, sourceOffset)
++                sourceOffset += value.length + 1
++            }
++            paragraph.clear()
++        }
++
++        lines.forEach { rawLine ->
++            val line = rawLine.trimEnd()
++            val fence = line.trim().takeIf { it.startsWith("```") || it.startsWith("~~~") }
++            if (fence != null) {
++                if (codeFence == null) {
++                    flushParagraph()
++                    codeFence = fence.take(3)
++                } else if (fence.startsWith(codeFence!!)) {
++                    flushParagraph()
++                    codeFence = null
++                } else {
++                    paragraph.append(line).append('\n')
++                }
++            } else if (codeFence == null && line.matches(MARKDOWN_HEADING)) {
++                flushParagraph()
++                val heading = line.trim().replace(Regex("^#{1,6}\\s*"), "").replace(Regex("\\s+#+$"), "").trim()
++                if (heading.isNotEmpty()) {
++                    sectionIndex += 1
++                    sections += heading to blocks.size
++                    blocks += NovelBlock.Heading(heading, sectionIndex)
++                    sourceOffset += heading.length + 1
++                }
++            } else if (line.isBlank()) {
++                flushParagraph()
++            } else {
++                val clean = if (codeFence == null) {
++                    markdownInlineToText(
++                        line.trimStart().replace(Regex("^>\\s?"), "").replace(Regex("^[-*+]\\s+"), "• "),
++                    )
++                } else line
++                paragraph.append(clean).append('\n')
++            }
++        }
++        flushParagraph()
++        if (blocks.isEmpty()) throw IllegalArgumentException("Markdown file contains no readable text")
++        val documentTitle = lines.firstNotNullOfOrNull { line ->
++            MARKDOWN_TITLE.matchEntire(line.trim())?.groupValues?.getOrNull(1)?.trim()?.takeIf(String::isNotBlank)
++        }
++        val chapterTitle = documentTitle ?: fileTitle(book.originalFileName)
++        val chapter = ParsedLocalChapter(
++            chapterId = chapterId(0),
++            title = chapterTitle,
++            orderIndex = 0,
++            sourceCharLength = sourceOffset,
++            payload = ParsedNovelPayload(
++                NovelChapterContent(
++                    volumeId = chapterId(0),
++                    volumeName = chapterTitle,
++                    blocks = blocks,
++                    sectionTitles = sections,
++                ),
++            ),
++        )
++        return ParsedLocalBook(documentTitle ?: book.title.ifBlank { chapterTitle }, book.author, listOf(chapter), emptyList())
++    }
++
++    private fun parseDocx(
++        book: LocalBookEntity,
++        file: File,
++        assets: MutableMap<String, LocalAssetEntity>,
++    ): ParsedLocalBook {
++        ZipArchive(file).use { archive ->
++            val documentBytes = archive.readRequired("word/document.xml", MAX_XML_BYTES)
++            val document = parseXml(documentBytes)
++            val relationships = readRelationships(archive, "word/_rels/document.xml.rels", "word/document.xml")
++            val body = document.getElementsByTagNameNS("*", "body").item(0)
++                ?: document.documentElement
++            val paragraphs = body.descendants().filter { it.isElement("p") }
++            val blocks = mutableListOf<NovelBlock>()
++            val sections = mutableListOf<Pair<String, Int>>()
++            var offset = 0
++            var sectionIndex = 0
++            paragraphs.forEach { paragraph ->
++                val text = wordParagraphText(paragraph).trim()
++                val style = paragraph.descendants().firstOrNull { it.isElement("pStyle") }
++                    ?.attributeByLocalName("val").orEmpty()
++                if (text.isNotEmpty()) {
++                    if (style.startsWith("Heading", ignoreCase = true) || style.equals("Title", true)) {
++                        sectionIndex += 1
++                        sections += text to blocks.size
++                        blocks += NovelBlock.Heading(text, sectionIndex)
++                    } else {
++                        blocks += NovelBlock.Paragraph(text, offset)
++                    }
++                    offset += text.length + 1
++                }
++                val embeddedImages = paragraph.descendants().filter { it.isElement("blip") }
++                for (imageNode in embeddedImages) {
++                    val relId = imageNode.attributeByLocalName("embed") ?: continue
++                    val path = relationships[relId] ?: continue
++                    val local = copyAssetFromZip(book, archive, path, assets) ?: continue
++                    blocks += NovelBlock.Illustration(
++                        imageUrl = "",
++                        localPath = local,
++                        caption = "",
++                        charOffset = offset,
++                    )
++                }
++            }
++            if (blocks.isEmpty()) throw IllegalArgumentException("DOCX document contains no readable paragraphs")
++            val title = readDocxCoreProperty(archive, "title")?.takeIf { it.isNotBlank() }
++                ?: fileTitle(book.originalFileName)
++            val author = readDocxCoreProperty(archive, "creator")?.takeIf { it.isNotBlank() }
++                ?: book.author
++            val chapter = ParsedLocalChapter(
++                chapterId = chapterId(0),
++                title = title,
++                orderIndex = 0,
++                sourceCharLength = offset,
++                payload = ParsedNovelPayload(
++                    NovelChapterContent(
++                        volumeId = chapterId(0),
++                        volumeName = title,
++                        blocks = blocks,
++                        sectionTitles = sections,
++                    ),
++                ),
++            )
++            return ParsedLocalBook(title.ifBlank { book.title }, author, listOf(chapter), emptyList())
++        }
++    }
++
++    private fun parseEpub(
++        book: LocalBookEntity,
++        file: File,
++        assets: MutableMap<String, LocalAssetEntity>,
++    ): ParsedLocalBook {
++        ZipArchive(file).use { archive ->
++            val container = parseXml(archive.readRequired("META-INF/container.xml", MAX_XML_BYTES))
++            val rootFile = container.getElementsByTagNameNS("*", "rootfile").item(0)
++                ?.let { (it as Element).getAttribute("full-path") }
++                ?.takeIf { it.isNotBlank() }
++                ?: throw IllegalArgumentException("EPUB package document is missing")
++            val packagePath = normalizeArchiveTarget("", rootFile)
++            val packageDoc = parseXml(archive.readRequired(packagePath, MAX_XML_BYTES))
++            val packageDirectory = packagePath.substringBeforeLast('/', "")
++            val manifest = LinkedHashMap<String, ManifestItem>()
++            packageDoc.getElementsByTagNameNS("*", "item").forEachNode { node ->
++                val element = node as Element
++                val id = element.getAttribute("id")
++                val href = element.getAttribute("href")
++                val mediaType = element.getAttribute("media-type")
++                if (id.isNotBlank() && href.isNotBlank() && !isExternalResource(href)) {
++                    manifest[id] = ManifestItem(
++                        id = id,
++                        path = normalizeArchiveTarget(packageDirectory, href),
++                        mediaType = mediaType,
++                    )
++                }
++            }
++            val spine = packageDoc.getElementsByTagNameNS("*", "itemref")
++            val spineItems = (0 until spine.length).mapNotNull { index ->
++                val idRef = (spine.item(index) as Element).getAttribute("idref")
++                manifest[idRef]
++            }.filterNot { item ->
++                item.mediaType.contains("nav", ignoreCase = true) || item.mediaType == "application/x-dtbncx+xml"
++            }
++            if (spineItems.isEmpty()) throw IllegalArgumentException("EPUB spine contains no readable chapters")
++
++            val metadata = packageDoc.getElementsByTagNameNS("*", "title").item(0)?.textContent?.trim().orEmpty()
++            val author = packageDoc.getElementsByTagNameNS("*", "creator").item(0)?.textContent?.trim().orEmpty()
++            val chapters = spineItems.mapIndexedNotNull { index, item ->
++                val chapterDoc = parseXml(archive.readRequired(item.path, MAX_XML_BYTES))
++                val body = chapterDoc.getElementsByTagNameNS("*", "body").item(0)
++                    ?: chapterDoc.documentElement
++                val blocks = mutableListOf<NovelBlock>()
++                val sections = mutableListOf<Pair<String, Int>>()
++                val offset = intArrayOf(0)
++                var sectionIndex = 0
++                collectXhtmlBlocks(
++                    node = body,
++                    archive = archive,
++                    basePath = item.path.substringBeforeLast('/', ""),
++                    book = book,
++                    assets = assets,
++                    blocks = blocks,
++                    sections = sections,
++                    offset = offset,
++                    sectionIndex = { sectionIndex++ },
++                )
++                if (blocks.isEmpty()) return@mapIndexedNotNull null
++                val heading = blocks.filterIsInstance<NovelBlock.Heading>().firstOrNull()?.title
++                val title = heading?.takeIf { it.isNotBlank() }
++                    ?: item.path.substringAfterLast('/').substringBeforeLast('.').ifBlank { "第${index + 1}章" }
++                val id = chapterId(index)
++                ParsedLocalChapter(
++                    chapterId = id,
++                    title = title,
++                    orderIndex = index,
++                    sourceCharLength = offset[0],
++                    payload = ParsedNovelPayload(
++                        NovelChapterContent(
++                            volumeId = id,
++                            volumeName = title,
++                            prevVolumeId = null,
++                            nextVolumeId = null,
++                            blocks = blocks,
++                            sectionTitles = sections,
++                        ),
++                    ),
++                )
++            }
++            if (chapters.isEmpty()) throw IllegalArgumentException("EPUB contains no readable XHTML content")
++            val linked = chapters.mapIndexed { index, chapter ->
++                val payload = (chapter.payload as ParsedNovelPayload).content
++                chapter.copy(
++                    payload = ParsedNovelPayload(
++                        payload.copy(
++                            prevVolumeId = chapters.getOrNull(index - 1)?.chapterId,
++                            nextVolumeId = chapters.getOrNull(index + 1)?.chapterId,
++                        ),
++                    ),
++                )
++            }
++            val title = metadata.ifBlank { fileTitle(book.originalFileName) }
++            return ParsedLocalBook(title.ifBlank { book.title }, author.ifBlank { book.author }, linked, emptyList())
++        }
++    }
++
++    private fun parseCbz(
++        book: LocalBookEntity,
++        file: File,
++        assets: MutableMap<String, LocalAssetEntity>,
++    ): ParsedLocalBook {
++        ZipArchive(file).use { archive ->
++            val images = archive.entries
++                .filter { !it.isDirectory && isImagePath(it.name) }
++                .sortedWith(NATURAL_ENTRY_ORDER)
++            if (images.isEmpty()) throw IllegalArgumentException("CBZ archive contains no supported image pages")
++            if (images.size > MAX_CBZ_PAGES) throw IllegalArgumentException("CBZ contains too many image pages")
++            val pages = images.mapIndexed { index, entry ->
++                val localPath = copyAssetFromZip(book, archive, entry.name, assets)
++                    ?: throw IllegalArgumentException("Unable to extract CBZ page")
++                MangaPage(index = index, imageUrl = "", localPath = localPath)
++            }
++            val id = chapterId(0)
++            val title = book.title.ifBlank { fileTitle(book.originalFileName) }
++            val chapter = ParsedLocalChapter(
++                chapterId = id,
++                title = title,
++                orderIndex = 0,
++                sourceCharLength = 0,
++                payload = ParsedMangaPayload(
++                    MangaChapterContent(
++                        chapterId = id,
++                        chapterName = title,
++                        pages = pages,
++                    ),
++                ),
++            )
++            return ParsedLocalBook(title, book.author, listOf(chapter), emptyList())
++        }
++    }
++
++    private fun collectXhtmlBlocks(
++        node: Node,
++        archive: ZipArchive,
++        basePath: String,
++        book: LocalBookEntity,
++        assets: MutableMap<String, LocalAssetEntity>,
++        blocks: MutableList<NovelBlock>,
++        sections: MutableList<Pair<String, Int>>,
++        offset: IntArray,
++        sectionIndex: () -> Int,
++    ) {
++        val children = node.childNodes
++        for (index in 0 until children.length) {
++            val child = children.item(index)
++            if (child.nodeType != Node.ELEMENT_NODE) continue
++            val element = child as Element
++            val name = element.localName?.lowercase(Locale.ROOT) ?: element.tagName.substringAfter(':').lowercase(Locale.ROOT)
++            when {
++                name in setOf("script", "style", "nav", "svg", "head") -> Unit
++                name == "img" -> {
++                    val source = element.getAttribute("src").ifBlank {
++                        element.getAttributeNS("http://www.w3.org/1999/xlink", "href")
++                    }
++                    if (source.isNotBlank() && !isExternalResource(source)) {
++                        val archivePath = normalizeArchiveTarget(basePath, source)
++                        val local = copyAssetFromZip(book, archive, archivePath, assets)
++                        if (local != null) {
++                            blocks += NovelBlock.Illustration(
++                                imageUrl = "",
++                                localPath = local,
++                                caption = element.getAttribute("alt"),
++                                charOffset = offset[0],
++                            )
++                        }
++                    }
++                }
++                name.matches(Regex("h[1-6]")) -> {
++                    val text = element.textContent.normalizeInlineText()
++                    if (text.isNotBlank()) {
++                        val section = sectionIndex()
++                        sections += text to blocks.size
++                        blocks += NovelBlock.Heading(text, section)
++                        offset[0] += text.length + 1
++                    }
++                }
++                name in setOf("p", "li", "blockquote", "pre") -> {
++                    val inline = StringBuilder()
++                    fun flushInline() {
++                        val text = inline.toString().normalizeInlineText()
++                        if (text.isNotBlank()) {
++                            blocks += NovelBlock.Paragraph(text, offset[0])
++                            offset[0] += text.length + 1
++                        }
++                        inline.clear()
++                    }
++                    fun appendInline(current: Node) {
++                        when (current.nodeType) {
++                            Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> inline.append(current.nodeValue.orEmpty())
++                            Node.ELEMENT_NODE -> {
++                                val childElement = current as Element
++                                val childName = childElement.localName?.lowercase(Locale.ROOT)
++                                    ?: childElement.tagName.substringAfter(':').lowercase(Locale.ROOT)
++                                if (childName == "img") {
++                                    flushInline()
++                                    val source = childElement.getAttribute("src").ifBlank {
++                                        childElement.getAttributeNS("http://www.w3.org/1999/xlink", "href")
++                                    }
++                                    if (source.isNotBlank() && !isExternalResource(source)) {
++                                        val path = normalizeArchiveTarget(basePath, source)
++                                        copyAssetFromZip(book, archive, path, assets)?.let { local ->
++                                            blocks += NovelBlock.Illustration("", local, childElement.getAttribute("alt"), offset[0])
++                                        }
++                                    }
++                                } else if (childName == "br") {
++                                    inline.append('\n')
++                                } else if (childName !in setOf("script", "style")) {
++                                    val nested = current.childNodes
++                                    for (nestedIndex in 0 until nested.length) appendInline(nested.item(nestedIndex))
++                                }
++                            }
++                        }
++                    }
++                    for (childIndex in 0 until childrenSafeLength(element)) appendInline(element.childNodes.item(childIndex))
++                    flushInline()
++                }
++                else -> collectXhtmlBlocks(
++                    child, archive, basePath, book, assets, blocks, sections, offset, sectionIndex,
++                )
++            }
++        }
++    }
++
++    private fun copyAssetFromZip(
++        book: LocalBookEntity,
++        archive: ZipArchive,
++        path: String,
++        assets: MutableMap<String, LocalAssetEntity>,
++    ): String? {
++        assets[path]?.let { return it.storageRelativePath }
++        val entry = archive.find(path) ?: return null
++        if (entry.isDirectory) return null
++        if (!isImagePath(path)) return null
++        val nextId = "asset-%04d".format(Locale.ROOT, assets.size + 1)
++        val extension = path.substringAfterLast('.', "bin").lowercase(Locale.ROOT).takeIf { it.matches(Regex("[a-z0-9]{1,8}")) } ?: "bin"
++        val mime = mimeTypeForExtension(extension)
++        val stored = archive.open(entry).use { input ->
++            contentStore.storeAsset(book.bookId, book.parserVersion, nextId, extension, mime, input)
++        }
++        assets[path] = stored
++        return stored.storageRelativePath
++    }
++
++    private fun readRelationships(
++        archive: ZipArchive,
++        relationshipPath: String,
++        sourcePath: String,
++    ): Map<String, String> {
++        val entry = archive.find(relationshipPath) ?: return emptyMap()
++        val document = parseXml(archive.read(entry, MAX_XML_BYTES))
++        val sourceDirectory = sourcePath.substringBeforeLast('/', "")
++        val relationships = mutableMapOf<String, String>()
++        document.getElementsByTagNameNS("*", "Relationship").forEachNode { node ->
++            val element = node as Element
++            if (element.getAttribute("TargetMode").equals("External", true)) return@forEachNode
++            val id = element.getAttribute("Id")
++            val target = element.getAttribute("Target")
++            if (id.isNotBlank() && target.isNotBlank()) {
++                relationships[id] = normalizeArchiveTarget(sourceDirectory, target)
++            }
++        }
++        return relationships
++    }
++
++    private fun readDocxCoreProperty(archive: ZipArchive, property: String): String? {
++        val entry = archive.find("docProps/core.xml") ?: return null
++        val doc = parseXml(archive.read(entry, MAX_XML_BYTES))
++        return doc.getElementsByTagNameNS("*", property).item(0)?.textContent?.trim()
++    }
++
++    private fun wordParagraphText(paragraph: Node): String {
++        val result = StringBuilder()
++        fun visit(node: Node) {
++            when (node.nodeType) {
++                Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> if (node.parentNode?.isElement("t") == true) result.append(node.nodeValue.orEmpty())
++                Node.ELEMENT_NODE -> when {
++                    node.isElement("tab") -> result.append('\t')
++                    node.isElement("br") -> result.append('\n')
++                    else -> {
++                        val children = node.childNodes
++                        for (index in 0 until children.length) visit(children.item(index))
++                    }
++                }
++            }
++        }
++        visit(paragraph)
++        return result.toString().normalizeInlineText()
++    }
++
++    private fun textParagraphBlocks(text: String): List<NovelBlock> {
++        val blocks = mutableListOf<NovelBlock>()
++        var offset = 0
++        text.replace("\r\n", "\n").replace('\r', '\n')
++            .split(Regex("\\n[\\t ]*\\n+"))
++            .map(String::trim)
++            .filter(String::isNotEmpty)
++            .forEach { paragraph ->
++                blocks += NovelBlock.Paragraph(paragraph, offset)
++                offset += paragraph.length + 1
++            }
++        return blocks
++    }
++
++    private fun novelChapter(
++        index: Int,
++        title: String,
++        blocks: List<NovelBlock>,
++    ): ParsedLocalChapter {
++        val id = chapterId(index)
++        val length = blocks.sumOf { block ->
++            when (block) {
++                is NovelBlock.Heading -> block.title.length
++                is NovelBlock.Paragraph -> block.text.length
++                is NovelBlock.Illustration -> 0
++            }
++        }
++        val sections = blocks.mapIndexedNotNull { blockIndex, block ->
++            (block as? NovelBlock.Heading)?.let { it.title to blockIndex }
++        }
++        return ParsedLocalChapter(
++            chapterId = id,
++            title = title.ifBlank { "第${index + 1}章" },
++            orderIndex = index,
++            sourceCharLength = length,
++            payload = ParsedNovelPayload(
++                NovelChapterContent(
++                    volumeId = id,
++                    volumeName = title,
++                    blocks = blocks,
++                    sectionTitles = sections,
++                ),
++            ),
++        )
++    }
++
++    private fun splitTextIntoChapters(text: String): List<TextSegment> {
++        val lines = text.lines()
++        val headings = lines.mapIndexedNotNull { index, raw ->
++            val line = raw.trim()
++            if (line.length in 2..80 && isChapterHeading(line)) index to line else null
++        }
++        if (headings.size < 2 || headings.first().first > 20) return listOf(TextSegment(text))
++        val starts = headings.map { it.first }
++        return starts.mapIndexed { index, start ->
++            val end = starts.getOrNull(index + 1) ?: lines.size
++            TextSegment(lines.subList(start, end).joinToString("\n"))
++        }.filter { it.text.isNotBlank() }
++    }
++
++    private fun isChapterHeading(value: String): Boolean = CHAPTER_HEADING.matches(value.trim())
++
++    private fun decodeText(file: File): String {
++        require(file.length() <= MAX_TEXT_BYTES) { "Text document exceeds the supported size limit" }
++        val bytes = file.readBytes()
++        if (bytes.isEmpty()) throw IllegalArgumentException("Text document is empty")
++        return decodeBytes(bytes).removePrefix("\uFEFF")
++    }
++
++    private fun decodeBytes(bytes: ByteArray): String {
++        if (bytes.size >= 4 && bytes[0] == 0x00.toByte() && bytes[1] == 0x00.toByte() &&
++            bytes[2] == 0xFE.toByte() && bytes[3] == 0xFF.toByte()
++        ) {
++            return decodeStrict(bytes.copyOfRange(4, bytes.size), Charset.forName("UTF-32BE"))
++        }
++        if (bytes.size >= 4 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() &&
++            bytes[2] == 0x00.toByte() && bytes[3] == 0x00.toByte()
++        ) {
++            return decodeStrict(bytes.copyOfRange(4, bytes.size), Charset.forName("UTF-32LE"))
++        }
++        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
++            return decodeStrict(bytes.copyOfRange(3, bytes.size), StandardCharsets.UTF_8)
++        }
++        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
++            return decodeStrict(bytes.copyOfRange(2, bytes.size), StandardCharsets.UTF_16LE)
++        }
++        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
++            return decodeStrict(bytes.copyOfRange(2, bytes.size), StandardCharsets.UTF_16BE)
++        }
++        val candidates = listOf("UTF-8", "GB18030", "Big5", "windows-1252")
++        for (candidate in candidates) {
++            try {
++                val charset = Charset.forName(candidate)
++                return decodeStrict(bytes, charset)
++            } catch (_: CharacterCodingException) {
++                // Try the next deterministic fallback.
++            } catch (_: IllegalArgumentException) {
++                // Charset is not available on this runtime.
++            }
++        }
++        return String(bytes, StandardCharsets.UTF_8)
++    }
++
++    private fun decodeStrict(bytes: ByteArray, charset: Charset): String =
++        charset.newDecoder()
++            .onMalformedInput(CodingErrorAction.REPORT)
++            .onUnmappableCharacter(CodingErrorAction.REPORT)
++            .decode(ByteBuffer.wrap(bytes))
++            .toString()
++
++    private fun normalizeText(value: String): String = Normalizer.normalize(
++        value.replace("\u0000", "").replace("\r\n", "\n").replace('\r', '\n'),
++        Normalizer.Form.NFC,
++    ).trim()
++
++    private fun String.normalizeInlineText(): String =
++        replace(Regex("[\\t\\u00A0 ]+"), " ").replace(Regex("\\s*\\n\\s*"), " ").trim()
++
++    private fun fileTitle(fileName: String): String =
++        fileName.substringAfterLast('/').substringBeforeLast('.').ifBlank { "未命名书籍" }
++
++    private fun chapterId(index: Int): String = "chapter-%04d".format(Locale.ROOT, index + 1)
++
++    private fun isExternalResource(value: String): Boolean =
++        value.startsWith("//") || Regex("^[A-Za-z][A-Za-z0-9+.-]*:").containsMatchIn(value.trim())
++
++    private fun isImagePath(path: String): Boolean {
++        val name = path.substringAfterLast('/')
++        if (name.startsWith("._") || path.split('/').any { it.equals("__MACOSX", true) }) return false
++        return path.substringAfterLast('.', "").lowercase(Locale.ROOT) in SUPPORTED_IMAGE_EXTENSIONS
++    }
++
++    private fun markdownInlineToText(value: String): String = value
++        .replace(Regex("!\\[([^\\]]*)]\\([^)]*\\)"), "$1")
++        .replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
++        .replace(Regex("(`{1,3})(.*?)\\1"), "$2")
++        .replace(Regex("(\\*\\*|__)(.+?)\\1"), "$2")
++        .replace(Regex("(~~)(.+?)\\1"), "$2")
++        .replace(Regex("(?<!\\w)([*!_])([^\\n]+?)\\1(?!\\w)"), "$2")
++
++    private fun mimeTypeForExtension(extension: String): String = when (extension.lowercase(Locale.ROOT)) {
++        "jpg", "jpeg" -> "image/jpeg"
++        "png" -> "image/png"
++        "webp" -> "image/webp"
++        "gif" -> "image/gif"
++        "svg" -> "image/svg+xml"
++        "avif" -> "image/avif"
++        "bmp" -> "image/bmp"
++        else -> "application/octet-stream"
++    }
++
++    private fun parseXml(bytes: ByteArray): org.w3c.dom.Document {
++        val factory = DocumentBuilderFactory.newInstance().apply {
++            isNamespaceAware = true
++            isXIncludeAware = false
++            isExpandEntityReferences = false
++            setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
++            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
++            setFeature("http://xml.org/sax/features/external-general-entities", false)
++            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
++            // These JAXP properties are not exposed by every Android parser provider. The
++            // mandatory feature flags above still reject DTDs and disable external entities.
++            runCatching { setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "") }
++            runCatching { setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "") }
++        }
++        val builder = factory.newDocumentBuilder()
++        builder.setErrorHandler(object : DefaultHandler() {
++            override fun warning(exception: SAXParseException) = throw exception
++            override fun error(exception: SAXParseException) = throw exception
++            override fun fatalError(exception: SAXParseException) = throw exception
++        })
++        return builder.parse(InputSource(ByteArrayInputStream(bytes)))
++    }
++
++    private fun normalizeArchiveTarget(baseDirectory: String, rawTarget: String): String {
++        val target = URLDecoder.decode(rawTarget.substringBefore('#').substringBefore('?').replace("+", "%2B"), "UTF-8")
++        require(target.isNotBlank() && !target.startsWith('/') && !target.contains('\\')) {
++            "Archive resource path is invalid"
++        }
++        require(!target.substringBefore('/').contains(':')) { "Archive resource path is absolute or external" }
++        val stack = baseDirectory.split('/').filter(String::isNotBlank).toMutableList()
++        target.split('/').forEach { segment ->
++            when (segment) {
++                "", "." -> Unit
++                ".." -> {
++                    require(stack.isNotEmpty()) { "Archive path escapes the document root" }
++                    stack.removeAt(stack.lastIndex)
++                }
++                else -> stack += segment
++            }
++        }
++        require(stack.isNotEmpty()) { "Archive resource path resolves to the archive root" }
++        return stack.joinToString("/")
++    }
++
++    private fun Node.isElement(localName: String): Boolean =
++        nodeType == Node.ELEMENT_NODE && (this.localName == localName || nodeName.substringAfter(':') == localName)
++
++    private fun Node.attributeByLocalName(name: String): String? {
++        if (nodeType != Node.ELEMENT_NODE) return null
++        val attributes = (this as Element).attributes
++        for (index in 0 until attributes.length) {
++            val attribute = attributes.item(index)
++            if (attribute.localName == name || attribute.nodeName.substringAfter(':') == name) {
++                return attribute.nodeValue
++            }
++        }
++        return null
++    }
++
++    private fun Node.descendants(): List<Node> {
++        val result = mutableListOf<Node>()
++        fun visit(node: Node) {
++            val children = node.childNodes
++            for (index in 0 until children.length) {
++                val child = children.item(index)
++                result += child
++                visit(child)
++            }
++        }
++        visit(this)
++        return result
++    }
++
++    private inline fun NodeList.forEachNode(block: (Node) -> Unit) {
++        for (index in 0 until length) block(item(index))
++    }
++
++    private fun childrenSafeLength(element: Element): Int = element.childNodes.length
++
++    private data class TextSegment(val text: String)
++    private data class ManifestItem(val id: String, val path: String, val mediaType: String)
++
++    private class ZipArchive(file: File) : AutoCloseable {
++        private val zip = ZipFile(file)
++        val entries: List<ZipEntry>
++        private val byName: Map<String, ZipEntry>
++
++        init {
++            val all = mutableListOf<ZipEntry>()
++            val names = mutableSetOf<String>()
++            val enumeration = zip.entries()
++            var totalBytes = 0L
++            while (enumeration.hasMoreElements()) {
++                val entry = enumeration.nextElement()
++                val normalized = validateEntryName(entry.name)
++                if (!names.add(normalized)) throw IllegalArgumentException("Archive contains duplicate normalized paths")
++                if (all.size >= MAX_ARCHIVE_ENTRIES) throw IllegalArgumentException("Archive contains too many entries")
++                val size = entry.size
++                if (!entry.isDirectory && size >= 0L) {
++                    if (size > MAX_ARCHIVE_ENTRY_BYTES) throw IllegalArgumentException("Archive entry exceeds the size limit")
++                    totalBytes += size
++                    if (totalBytes > MAX_ARCHIVE_TOTAL_BYTES) throw IllegalArgumentException("Archive expands beyond the size limit")
++                    val compressed = entry.compressedSize
++                    if (size > 1024L * 1024L && compressed > 0L && size / compressed.coerceAtLeast(1L) > MAX_COMPRESSION_RATIO) {
++                        throw IllegalArgumentException("Archive compression ratio is suspicious")
++                    }
++                }
++                all += entry
++            }
++            entries = all
++            byName = all.associateBy { validateEntryName(it.name) }
++        }
++
++        fun find(path: String): ZipEntry? = byName[path]
++
++        fun readRequired(path: String, maxBytes: Int): ByteArray =
++            read(find(path) ?: throw IllegalArgumentException("Archive is missing required entry: $path"), maxBytes)
++
++        fun read(entry: ZipEntry, maxBytes: Int): ByteArray = open(entry).use { input ->
++            val output = ByteArrayOutputStream(minOf(entry.size.coerceAtLeast(0L), maxBytes.toLong()).toInt())
++            val buffer = ByteArray(16 * 1024)
++            var total = 0
++            while (true) {
++                val count = input.read(buffer)
++                if (count < 0) break
++                total += count
++                if (total > maxBytes) throw IllegalArgumentException("Archive XML entry exceeds the size limit")
++                output.write(buffer, 0, count)
++            }
++            output.toByteArray()
++        }
++
++        fun open(entry: ZipEntry): InputStream = zip.getInputStream(entry)
++
++        override fun close() = zip.close()
++
++        private fun validateEntryName(rawName: String): String {
++            require(rawName.isNotBlank() && !rawName.startsWith('/') && !rawName.contains('\\')) {
++                "Archive contains an absolute or invalid entry path"
++            }
++            val segments = rawName.split('/').filter(String::isNotEmpty)
++            require(segments.none { it == "." || it == ".." || it.contains(':') }) {
++                "Archive contains a path traversal entry"
++            }
++            require(segments.isNotEmpty()) { "Archive contains an invalid entry path" }
++            return segments.joinToString("/")
++        }
++    }
++
++    companion object {
++        private const val MAX_TEXT_BYTES = 64L * 1024L * 1024L
++        private const val MAX_XML_BYTES = 16 * 1024 * 1024
++        private const val MAX_ARCHIVE_ENTRIES = 25_000
++        private const val MAX_ARCHIVE_ENTRY_BYTES = 128L * 1024L * 1024L
++        private const val MAX_ARCHIVE_TOTAL_BYTES = 512L * 1024L * 1024L
++        private const val MAX_COMPRESSION_RATIO = 500L
++        private const val MAX_CBZ_PAGES = 10_000
++        private val BOOK_ID = Regex("[A-Za-z0-9_-]{1,80}")
++        private val MARKDOWN_HEADING = Regex("^#{1,6}\\s+.+$")
++        private val MARKDOWN_TITLE = Regex("^#\\s+(.+?)\\s*#*$")
++        private val CHAPTER_HEADING = Regex(
++            "^(第[0-9零〇一二两三四五六七八九十百千万廿卅]+[章节回卷部篇].{0,70}|" +
++                "(?:chapter|part|book)\\s+[0-9ivxlcdm]+(?:\\s*[:：.、-].*)?|" +
++                "序章|前言|楔子|序幕|终章|尾声|后记|番外(?:篇)?(?:\\s*\\d+)?|" +
++                "prologue|epilogue|foreword|afterword|interlude)$",
++            RegexOption.IGNORE_CASE,
++        )
++        private val SUPPORTED_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "svg", "tif", "tiff")
++    }
++}
++
++private val NATURAL_ENTRY_ORDER: Comparator<ZipEntry> = Comparator { left, right ->
++    naturalCompare(left.name, right.name)
++}
++
++private fun naturalCompare(left: String, right: String): Int {
++    var a = 0
++    var b = 0
++    while (a < left.length && b < right.length) {
++        val ca = left[a]
++        val cb = right[b]
++        if (ca.isDigit() && cb.isDigit()) {
++            var aEnd = a
++            var bEnd = b
++            while (aEnd < left.length && left[aEnd].isDigit()) aEnd++
++            while (bEnd < right.length && right[bEnd].isDigit()) bEnd++
++            val leftNumber = left.substring(a, aEnd).trimStart('0').ifEmpty { "0" }
++            val rightNumber = right.substring(b, bEnd).trimStart('0').ifEmpty { "0" }
++            if (leftNumber.length != rightNumber.length) return leftNumber.length.compareTo(rightNumber.length)
++            val numeric = leftNumber.compareTo(rightNumber)
++            if (numeric != 0) return numeric
++            a = aEnd
++            b = bEnd
++        } else {
++            val compare = ca.lowercaseChar().compareTo(cb.lowercaseChar())
++            if (compare != 0) return compare
++            a++
++            b++
++        }
++    }
++    return (left.length - a).compareTo(right.length - b)
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParserModule.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParserModule.kt
+new file mode 100644
+index 0000000..f632208
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParserModule.kt
+@@ -0,0 +1,25 @@
++package com.purecopy.reader.data.repository.local.parser
++
++import android.content.Context
++import dagger.Module
++import dagger.Provides
++import dagger.hilt.InstallIn
++import dagger.hilt.android.qualifiers.ApplicationContext
++import dagger.hilt.components.SingletonComponent
++import java.io.File
++import javax.inject.Singleton
++
++@Module
++@InstallIn(SingletonComponent::class)
++object LocalBookParserModule {
++    @Provides
++    @Singleton
++    fun provideLocalBookContentStore(
++        @ApplicationContext context: Context,
++    ): LocalBookContentStore = LocalBookContentStore(File(context.filesDir, "library"))
++
++    @Provides
++    @Singleton
++    fun provideLocalBookParser(contentStore: LocalBookContentStore): LocalBookParser =
++        LocalBookParser(contentStore)
++}
+diff --git a/app/src/test/java/com/purecopy/reader/LocalBookParserTest.kt b/app/src/test/java/com/purecopy/reader/LocalBookParserTest.kt
+new file mode 100644
+index 0000000..a45217b
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/LocalBookParserTest.kt
+@@ -0,0 +1,277 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.core.database.LocalBookEntity
++import com.purecopy.reader.data.repository.local.parser.LocalBookContentStore
++import com.purecopy.reader.data.repository.local.parser.LocalBookParser
++import com.purecopy.reader.data.repository.local.parser.ParsedMangaPayload
++import com.purecopy.reader.data.repository.local.parser.ParsedNovelPayload
++import com.purecopy.reader.domain.model.NovelBlock
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.io.ByteArrayOutputStream
++import java.io.File
++import java.nio.charset.Charset
++import java.nio.file.Files
++import java.security.MessageDigest
++import java.util.zip.ZipEntry
++import java.util.zip.ZipOutputStream
++
++class LocalBookParserTest {
++    private val root = Files.createTempDirectory("copycopy-parser-test").toFile()
++    private val store = LocalBookContentStore(File(root, "library"))
++    private val parser = LocalBookParser(store)
++
++    @After
++    fun tearDown() {
++        root.deleteRecursively()
++    }
++
++    @Test
++    fun parsesUtf8BomAndSplitsChineseChapterHeadings() {
++        val content = "\uFEFF第一章 初遇\n这是第一段。\n\n这是第二段。\n\n第二章 重逢\n这是第三段。"
++        val result = parse("TXT", "novel.txt", content.toByteArray(Charsets.UTF_8))
++
++        assertEquals(2, result.chapters.size)
++        assertEquals("第一章 初遇", result.chapters[0].title)
++        assertEquals("第二章 重逢", result.chapters[1].title)
++        val first = (result.chapters[0].payload as ParsedNovelPayload).content
++        assertEquals(2, first.blocks.filterIsInstance<NovelBlock.Paragraph>().size)
++    }
++
++    @Test
++    fun decodesUtf16LittleEndianWithBom() {
++        val content = "第一章 标题\nUTF-16 正文。"
++        val bytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + content.toByteArray(Charsets.UTF_16LE)
++        val result = parse("TXT", "utf16.txt", bytes)
++        val paragraph = (result.chapters.single().payload as ParsedNovelPayload).content.blocks
++            .filterIsInstance<NovelBlock.Paragraph>().single()
++        assertEquals("UTF-16 正文。", paragraph.text)
++    }
++
++    @Test
++    fun decodesGb18030WhenUtf8IsInvalid() {
++        val content = "第一章 开始\n这是中文正文。\n\n第二章 继续\n仍然是中文。"
++        val bytes = content.toByteArray(Charset.forName("GB18030"))
++        val result = parse("TXT", "legacy.txt", bytes)
++
++        assertEquals(2, result.chapters.size)
++        val blocks = (result.chapters.first().payload as ParsedNovelPayload).content.blocks
++        assertTrue(blocks.filterIsInstance<NovelBlock.Paragraph>().first().text.contains("中文正文"))
++    }
++
++    @Test
++    fun parsesMarkdownHeadingsAndParagraphs() {
++        val content = "# The Novel\n\n## Chapter One\nA **bold** [link](https://example.invalid).\n\n### Scene\nAnother paragraph."
++        val result = parse("MARKDOWN", "book.md", content.toByteArray(Charsets.UTF_8))
++        val parsed = (result.chapters.single().payload as ParsedNovelPayload).content
++
++        assertEquals(3, parsed.blocks.filterIsInstance<NovelBlock.Heading>().size)
++        assertEquals(2, parsed.blocks.filterIsInstance<NovelBlock.Paragraph>().size)
++        assertEquals("A bold link.", parsed.blocks.filterIsInstance<NovelBlock.Paragraph>().first().text)
++        assertEquals("The Novel", result.title)
++    }
++
++    @Test
++    fun parsesEpubSpineAndExtractsRelativeImageAsset() {
++        val epub = zipOf(
++            "META-INF/container.xml" to """
++                <?xml version="1.0"?>
++                <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
++                  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
++                </container>
++            """.trimIndent().toByteArray(),
++            "OEBPS/content.opf" to """
++                <?xml version="1.0"?>
++                <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
++                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
++                    <dc:title>EPUB Test</dc:title><dc:creator>Author A</dc:creator>
++                  </metadata>
++                  <manifest>
++                    <item id="c1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
++                    <item id="img1" href="Images/cover.jpg" media-type="image/jpeg"/>
++                  </manifest>
++                  <spine><itemref idref="c1"/></spine>
++                </package>
++            """.trimIndent().toByteArray(),
++            "OEBPS/Text/ch1.xhtml" to """
++                <?xml version="1.0"?>
++                <html xmlns="http://www.w3.org/1999/xhtml"><body>
++                  <h1>Chapter One</h1><p>Hello from EPUB.</p>
++                  <p><img src="../Images/cover.jpg" alt="A cover"/></p>
++                  <p><img src="https://example.invalid/remote.jpg" alt="Remote"/></p>
++                </body></html>
++            """.trimIndent().toByteArray(),
++            "OEBPS/Images/cover.jpg" to byteArrayOf(1, 2, 3, 4, 5, 6),
++        )
++        val result = parse("EPUB", "sample.epub", epub)
++        val payload = (result.chapters.single().payload as ParsedNovelPayload).content
++
++        assertEquals("EPUB Test", result.title)
++        assertEquals("Author A", result.author)
++        assertTrue(payload.blocks.any { it is NovelBlock.Paragraph && it.text.contains("Hello from EPUB") })
++        assertEquals(1, result.assets.size)
++        val illustration = payload.blocks.filterIsInstance<NovelBlock.Illustration>().single()
++        assertNotNull(illustration.localPath)
++        assertTrue(illustration.localPath!!.contains("/assets/asset-0001.jpg"))
++    }
++
++    @Test
++    fun parsesDocxTextAndEmbeddedImageRelationship() {
++        val docx = zipOf(
++            "word/document.xml" to """
++                <?xml version="1.0"?>
++                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
++                  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
++                  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
++                  <w:body>
++                    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Opening</w:t></w:r></w:p>
++                    <w:p><w:r><w:t>DOCX paragraph.</w:t></w:r></w:p>
++                    <w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
++                  </w:body>
++                </w:document>
++            """.trimIndent().toByteArray(),
++            "word/_rels/document.xml.rels" to """
++                <?xml version="1.0"?>
++                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
++                  <Relationship Id="rId1" Type="image" Target="media/picture.png"/>
++                </Relationships>
++            """.trimIndent().toByteArray(),
++            "word/media/picture.png" to byteArrayOf(9, 8, 7, 6),
++        )
++        val result = parse("DOCX", "document.docx", docx)
++        val payload = (result.chapters.single().payload as ParsedNovelPayload).content
++
++        assertTrue(payload.blocks.any { it is NovelBlock.Heading && it.title == "Opening" })
++        assertTrue(payload.blocks.any { it is NovelBlock.Paragraph && it.text == "DOCX paragraph." })
++        assertEquals(1, payload.blocks.filterIsInstance<NovelBlock.Illustration>().size)
++        assertEquals(1, result.assets.size)
++    }
++
++    @Test
++    fun parsesCbzPagesInNaturalNumericOrder() {
++        val cbz = zipOf(
++            "page10.jpg" to byteArrayOf(10, 10),
++            "page2.jpg" to byteArrayOf(2, 2),
++            "page1.jpg" to byteArrayOf(1, 1),
++        )
++        val result = parse("CBZ", "comic.cbz", cbz)
++        val payload = (result.chapters.single().payload as ParsedMangaPayload).content
++
++        assertEquals(listOf(0, 1, 2), payload.pages.map { it.index })
++        assertEquals(3, result.assets.size)
++        val pageHashes = result.assets.map { it.sha256 }
++        assertEquals(
++            listOf(hash(byteArrayOf(1, 1)), hash(byteArrayOf(2, 2)), hash(byteArrayOf(10, 10))),
++            pageHashes,
++        )
++        assertTrue(payload.pages.all { !it.localPath.isNullOrBlank() })
++    }
++
++    @Test
++    fun rejectsArchivePathTraversal() {
++        val malicious = zipOf("../outside.txt" to "nope".toByteArray())
++        val file = File(root, "malicious.cbz").apply { writeBytes(malicious) }
++        val error = runCatching { parser.parse(book("CBZ", "malicious.cbz"), file) }.exceptionOrNull()
++
++        assertNotNull(error)
++        assertFalse(File(root, "outside.txt").exists())
++    }
++
++    @Test
++    fun writesVersionedChapterPayloadAndPreventsRelativePathEscape() {
++        val relative = store.writeChapterJson("book-test", 1, "chapter-0001", "{\"ok\":true}")
++        val file = store.resolve(relative)
++
++        assertTrue(file.isFile)
++        assertEquals("{\"ok\":true}", file.readText())
++        assertTrue(runCatching { store.resolve("../outside.txt") }.isFailure)
++    }
++
++    @Test
++    fun rejectsDocxDoctypeAndExternalEntity() {
++        val docx = zipOf(
++            "word/document.xml" to """
++                <?xml version="1.0"?>
++                <!DOCTYPE w:document [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
++                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
++                  <w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body>
++                </w:document>
++            """.trimIndent().toByteArray(),
++        )
++        val file = File(root, "unsafe.docx").apply { writeBytes(docx) }
++        val error = runCatching { parser.parse(book("DOCX", "unsafe.docx"), file) }.exceptionOrNull()
++        assertNotNull(error)
++    }
++
++    @Test
++    fun rejectsWhitespaceOnlyTextFile() {
++        val error = runCatching { parse("TXT", "blank.txt", "  \n\n  ".toByteArray()) }.exceptionOrNull()
++        assertNotNull(error)
++    }
++
++    @Test
++    fun rejectsAssetsThatExceedThePerAssetLimitAndCleansTemporaryFile() {
++        val error = runCatching {
++            store.storeAsset(
++                bookId = "book-test",
++                parserVersion = 1,
++                assetId = "asset-0001",
++                extension = "jpg",
++                mimeType = "image/jpeg",
++                source = byteArrayOf(1, 2, 3).inputStream(),
++                maxBytes = 2L,
++            )
++        }.exceptionOrNull()
++        assertNotNull(error)
++        assertFalse(File(root, "library/book-test/content/v1/assets/asset-0001.jpg.part").exists())
++    }
++
++    @Test
++    fun pdfParsingIsExplicitlyDeferredToA23() {
++        val file = File(root, "sample.pdf").apply { writeBytes("%PDF-1.7".toByteArray()) }
++        val error = runCatching { parser.parse(book("PDF", "sample.pdf"), file) }.exceptionOrNull()
++        assertTrue(error is UnsupportedOperationException)
++    }
++
++    private fun parse(format: String, name: String, bytes: ByteArray) : com.purecopy.reader.data.repository.local.parser.ParsedLocalBook {
++        val source = File(root, name).apply { writeBytes(bytes) }
++        return parser.parse(book(format, name), source)
++    }
++
++    private fun book(format: String, name: String) = LocalBookEntity(
++        bookId = "book-test",
++        title = "",
++        author = "",
++        format = format,
++        originalFileName = name,
++        storageRelativePath = "library/book-test/original/source.${format.lowercase()}",
++        coverRelativePath = "",
++        fileSizeBytes = 1L,
++        sha256 = "test-hash",
++        parseStatus = "PENDING",
++        parserVersion = 1,
++        importedAt = 1L,
++        updatedAt = 1L,
++        lastOpenedAt = 0L,
++    )
++
++    private fun zipOf(vararg entries: Pair<String, ByteArray>): ByteArray {
++        val bytes = ByteArrayOutputStream()
++        ZipOutputStream(bytes).use { zip ->
++            entries.forEach { (name, value) ->
++                zip.putNextEntry(ZipEntry(name))
++                zip.write(value)
++                zip.closeEntry()
++            }
++        }
++        return bytes.toByteArray()
++    }
++
++    private fun hash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
++        .digest(bytes)
++        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
++}
