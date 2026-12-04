@@ -1,0 +1,93 @@
+--- a/app/src/main/java/com/purecopy/reader/feature/reader/manga/MangaReaderScreen.kt
++++ b/app/src/main/java/com/purecopy/reader/feature/reader/manga/MangaReaderScreen.kt
+@@ -444,45 +444,49 @@
+-    // Scroll to initial/jumped chapter page when explicitly switching chapters
+-    LaunchedEffect(state.jumpNonce) {
+-        if (activeChapter != null && activeChapter.pages.isNotEmpty()) {
+-            val targetPage = state.currentPage.coerceIn(0, activeChapter.pages.lastIndex)
+-            if (settings.mangaReadMode == MangaReadMode.WEBTOON) {
+-                val targetRow = webtoonRows.indexOfFirst {
+-                    it is WebtoonRow.PageItem && it.chapterId == activeChapter.chapterId && it.page.index == targetPage
+-                }.coerceAtLeast(0)
++    // Restore the shared logical manga position whenever the chapter or reading mode changes.
++    // Start observing only after the target UI state has been positioned, so its stale initial
++    // value cannot overwrite the saved anchor during a mode switch.
++    LaunchedEffect(
++        listState,
++        pagerState,
++        settings.mangaReadMode,
++        state.activeChapterId,
++        state.jumpNonce,
++        webtoonRows,
++    ) {
++        val chapter = activeChapter ?: return@LaunchedEffect
++        if (chapter.pages.isEmpty()) return@LaunchedEffect
++
++        val targetPage = state.currentPage.coerceIn(0, chapter.pages.lastIndex)
++        if (settings.mangaReadMode == MangaReadMode.WEBTOON) {
++            if (webtoonRows.isEmpty()) return@LaunchedEffect
++            val targetRow = webtoonRows.indexOfFirst {
++                it is WebtoonRow.PageItem &&
++                    it.chapterId == chapter.chapterId &&
++                    it.page.index == targetPage
++            }
++            if (targetRow >= 0 && listState.firstVisibleItemIndex != targetRow) {
+                 listState.scrollToItem(targetRow)
+-            } else {
+-                pagerState.scrollToPage(targetPage)
+             }
++
++            snapshotFlow {
++                val visiblePage = listState.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { itemInfo ->
++                    webtoonRows.getOrNull(itemInfo.index) as? WebtoonRow.PageItem
++                }
++                val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
++                visiblePage to lastVisibleIndex
++            }
++                .distinctUntilChanged()
++                .collect { (row, lastVisibleIndex) ->
++                    row?.let { viewModel.onVisiblePositionChanged(it.chapterId, it.page.index) }
++                    if (lastVisibleIndex >= webtoonRows.lastIndex - 2) {
++                        viewModel.loadNextChapterSeamless()
++                    }
++                }
++        } else {
++            pagerState.scrollToPage(targetPage)
++            snapshotFlow { pagerState.currentPage }
++                .distinctUntilChanged()
++                .collect { pageIndex ->
++                    viewModel.onVisiblePositionChanged(chapter.chapterId, pageIndex)
++                }
+         }
+     }
+-
+-    // Track active chapter/page & auto-append next chapter seamlessly in WEBTOON mode
+-    LaunchedEffect(listState, settings.mangaReadMode, webtoonRows) {
+-        if (settings.mangaReadMode != MangaReadMode.WEBTOON || webtoonRows.isEmpty()) return@LaunchedEffect
+-        snapshotFlow {
+-            val firstIdx = listState.firstVisibleItemIndex
+-            val lastIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+-            firstIdx to lastIdx
+-        }
+-            .distinctUntilChanged()
+-            .collect { (firstIdx, lastIdx) ->
+-                val row = webtoonRows.getOrNull(firstIdx)
+-                if (row is WebtoonRow.PageItem) {
+-                    viewModel.onVisiblePositionChanged(row.chapterId, row.page.index)
+-                }
+-                if (lastIdx >= webtoonRows.lastIndex - 2) {
+-                    viewModel.loadNextChapterSeamless()
+-                }
+-            }
+-    }
+-
+-    // Track pager page in L2R / R2L mode
+-    LaunchedEffect(pagerState, settings.mangaReadMode, state.activeChapterId) {
+-        if (settings.mangaReadMode == MangaReadMode.WEBTOON) return@LaunchedEffect
+-        snapshotFlow { pagerState.currentPage }
+-            .distinctUntilChanged()
+-            .collect { idx ->
+-                val chapId = state.activeChapterId
+-                if (chapId.isNotBlank()) viewModel.onVisiblePositionChanged(chapId, idx)
+-            }
+-    }
