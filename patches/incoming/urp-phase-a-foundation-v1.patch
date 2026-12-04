@@ -1,0 +1,199 @@
+diff --git a/app/src/main/java/com/purecopy/reader/core/reader/progress/ReadingAnchor.kt b/app/src/main/java/com/purecopy/reader/core/reader/progress/ReadingAnchor.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/core/reader/progress/ReadingAnchor.kt
+@@ -0,0 +1,41 @@
++package com.purecopy.reader.core.reader.progress
++
++data class ReadingWorkKey(val sourceId: String, val contentType: String, val pathWord: String) {
++    init {
++        require(sourceId.isNotBlank())
++        require(contentType == "MANGA" || contentType == "NOVEL")
++        require(pathWord.isNotBlank())
++    }
++}
++
++/** A stable location in the original work, independent of the active UI mode. */
++sealed interface ReadingAnchor {
++    val chapterId: String
++
++    data class Manga(override val chapterId: String, val pageIndex: Int) : ReadingAnchor {
++        init { require(chapterId.isNotBlank()); require(pageIndex >= 0) }
++    }
++
++    data class Novel(
++        override val chapterId: String,
++        val charOffset: Int,
++        val blockIndexHint: Int = 0,
++        val scrollOffsetPxHint: Int = 0,
++    ) : ReadingAnchor {
++        init {
++            require(chapterId.isNotBlank())
++            require(charOffset >= 0)
++            require(blockIndexHint >= 0)
++            require(scrollOffsetPxHint >= 0)
++        }
++    }
++}
++
++enum class ReadingSessionPhase { LOADING, RESTORING, ACTIVE, SWITCHING, CLOSING }
++
++data class ReadingSessionSnapshot(
++    val workKey: ReadingWorkKey,
++    val phase: ReadingSessionPhase = ReadingSessionPhase.LOADING,
++    val generation: Long = 0L,
++    val anchor: ReadingAnchor? = null,
++)
+diff --git a/app/src/main/java/com/purecopy/reader/core/reader/progress/MangaProgressMapper.kt b/app/src/main/java/com/purecopy/reader/core/reader/progress/MangaProgressMapper.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/core/reader/progress/MangaProgressMapper.kt
+@@ -0,0 +1,14 @@
++package com.purecopy.reader.core.reader.progress
++
++/** Persist source-order page indices. RTL affects presentation, never stored indices. */
++object MangaProgressMapper {
++    fun clampPageIndex(pageIndex: Int, pageCount: Int): Int? {
++        if (pageCount <= 0) return null
++        return pageIndex.coerceIn(0, pageCount - 1)
++    }
++
++    fun anchorForPage(chapterId: String, pageIndex: Int, pageCount: Int): ReadingAnchor.Manga? {
++        if (chapterId.isBlank()) return null
++        return clampPageIndex(pageIndex, pageCount)?.let { ReadingAnchor.Manga(chapterId, it) }
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/core/reader/progress/NovelProgressMapper.kt b/app/src/main/java/com/purecopy/reader/core/reader/progress/NovelProgressMapper.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/core/reader/progress/NovelProgressMapper.kt
+@@ -0,0 +1,33 @@
++package com.purecopy.reader.core.reader.progress
++
++data class NovelBlockRange(val blockIndex: Int, val startCharOffset: Int, val endCharOffsetExclusive: Int) {
++    init {
++        require(blockIndex >= 0)
++        require(startCharOffset >= 0)
++        require(endCharOffsetExclusive >= startCharOffset)
++    }
++}
++
++object NovelProgressMapper {
++    /** Resolve an original-source character offset to its containing or next text block. */
++    fun blockIndexForOffset(offset: Int, blocks: List<NovelBlockRange>): Int? {
++        if (blocks.isEmpty()) return null
++        val safeOffset = offset.coerceAtLeast(0)
++        blocks.firstOrNull { safeOffset >= it.startCharOffset && safeOffset < it.endCharOffsetExclusive }
++            ?.let { return it.blockIndex }
++        return blocks.firstOrNull { it.startCharOffset >= safeOffset }?.blockIndex ?: blocks.last().blockIndex
++    }
++
++    /** pageStartOffsets must be sorted source offsets from the current pagination pass. */
++    fun pageIndexForOffset(offset: Int, pageStartOffsets: List<Int>): Int? {
++        if (pageStartOffsets.isEmpty()) return null
++        require(pageStartOffsets.all { it >= 0 })
++        require(pageStartOffsets.zipWithNext().all { (a, b) -> a <= b })
++        return pageStartOffsets.indexOfLast { it <= offset.coerceAtLeast(0) }.coerceAtLeast(0)
++    }
++
++    fun anchor(chapterId: String, charOffset: Int, blockIndexHint: Int = 0, scrollOffsetPxHint: Int = 0): ReadingAnchor.Novel? {
++        if (chapterId.isBlank()) return null
++        return ReadingAnchor.Novel(chapterId, charOffset.coerceAtLeast(0), blockIndexHint.coerceAtLeast(0), scrollOffsetPxHint.coerceAtLeast(0))
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/core/reader/progress/ReadingSessionController.kt b/app/src/main/java/com/purecopy/reader/core/reader/progress/ReadingSessionController.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/core/reader/progress/ReadingSessionController.kt
+@@ -0,0 +1,40 @@
++package com.purecopy.reader.core.reader.progress
++
++/** UI-independent guard against progress events emitted during restore or from stale observers. */
++class ReadingSessionController(workKey: ReadingWorkKey) {
++    var snapshot: ReadingSessionSnapshot = ReadingSessionSnapshot(workKey)
++        private set
++
++    fun beginRestore(anchor: ReadingAnchor?): Long {
++        check(snapshot.phase == ReadingSessionPhase.LOADING || snapshot.phase == ReadingSessionPhase.SWITCHING)
++        val next = snapshot.generation + 1
++        snapshot = snapshot.copy(phase = ReadingSessionPhase.RESTORING, generation = next, anchor = anchor)
++        return next
++    }
++
++    fun activate(generation: Long): Boolean {
++        if (snapshot.phase != ReadingSessionPhase.RESTORING || snapshot.generation != generation) return false
++        snapshot = snapshot.copy(phase = ReadingSessionPhase.ACTIVE)
++        return true
++    }
++
++    fun beginModeSwitch(): Long {
++        check(snapshot.phase == ReadingSessionPhase.ACTIVE)
++        val next = snapshot.generation + 1
++        snapshot = snapshot.copy(phase = ReadingSessionPhase.SWITCHING, generation = next)
++        return next
++    }
++
++    fun acceptProgress(anchor: ReadingAnchor, generation: Long): Boolean {
++        if (snapshot.phase != ReadingSessionPhase.ACTIVE || snapshot.generation != generation) return false
++        if (snapshot.workKey.contentType == "MANGA" && anchor !is ReadingAnchor.Manga) return false
++        if (snapshot.workKey.contentType == "NOVEL" && anchor !is ReadingAnchor.Novel) return false
++        snapshot = snapshot.copy(anchor = anchor)
++        return true
++    }
++
++    fun beginClosing(): ReadingAnchor? {
++        if (snapshot.phase != ReadingSessionPhase.CLOSING) snapshot = snapshot.copy(phase = ReadingSessionPhase.CLOSING)
++        return snapshot.anchor
++    }
++}
+diff --git a/app/src/test/java/com/purecopy/reader/core/reader/progress/ReadingProgressMapperTest.kt b/app/src/test/java/com/purecopy/reader/core/reader/progress/ReadingProgressMapperTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/core/reader/progress/ReadingProgressMapperTest.kt
+@@ -0,0 +1,46 @@
++package com.purecopy.reader.core.reader.progress
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class ReadingProgressMapperTest {
++    @Test fun mangaIndicesStayInSourceOrderAndAreClamped() {
++        assertEquals(0, MangaProgressMapper.clampPageIndex(-4, 20))
++        assertEquals(19, MangaProgressMapper.clampPageIndex(30, 20))
++        assertEquals(7, MangaProgressMapper.clampPageIndex(7, 20))
++        assertNull(MangaProgressMapper.clampPageIndex(0, 0))
++    }
++
++    @Test fun novelOffsetFindsContainingOrNextBlock() {
++        val blocks = listOf(NovelBlockRange(2, 0, 100), NovelBlockRange(4, 120, 200), NovelBlockRange(7, 240, 300))
++        assertEquals(2, NovelProgressMapper.blockIndexForOffset(40, blocks))
++        assertEquals(4, NovelProgressMapper.blockIndexForOffset(110, blocks))
++        assertEquals(7, NovelProgressMapper.blockIndexForOffset(500, blocks))
++        assertNull(NovelProgressMapper.blockIndexForOffset(0, emptyList()))
++    }
++
++    @Test fun novelOffsetMapsToFreshPagination() {
++        val starts = listOf(0, 420, 850, 1290)
++        assertEquals(0, NovelProgressMapper.pageIndexForOffset(100, starts))
++        assertEquals(1, NovelProgressMapper.pageIndexForOffset(420, starts))
++        assertEquals(2, NovelProgressMapper.pageIndexForOffset(900, starts))
++        assertEquals(3, NovelProgressMapper.pageIndexForOffset(5000, starts))
++        assertNull(NovelProgressMapper.pageIndexForOffset(10, emptyList()))
++    }
++
++    @Test fun sessionRejectsRestoreAndStaleGenerationEvents() {
++        val session = ReadingSessionController(ReadingWorkKey("source", "NOVEL", "work"))
++        val first = session.beginRestore(null)
++        val anchor = ReadingAnchor.Novel("chapter", 120)
++        assertFalse(session.acceptProgress(anchor, first))
++        assertTrue(session.activate(first))
++        assertTrue(session.acceptProgress(anchor, first))
++        val switching = session.beginModeSwitch()
++        assertFalse(session.acceptProgress(ReadingAnchor.Novel("chapter", 140), first))
++        assertFalse(session.activate(first))
++        val restoring = session.beginRestore(anchor)
++        assertTrue(restoring > switching)
++        assertTrue(session.activate(restoring))
++        assertTrue(session.acceptProgress(ReadingAnchor.Novel("chapter", 160), restoring))
++    }
++}
