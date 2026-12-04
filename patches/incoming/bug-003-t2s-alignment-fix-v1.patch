@@ -1,0 +1,46 @@
+diff --git a/app/src/main/java/com/purecopy/reader/core/text/ChineseConverter.kt b/app/src/main/java/com/purecopy/reader/core/text/ChineseConverter.kt
+--- a/app/src/main/java/com/purecopy/reader/core/text/ChineseConverter.kt
++++ b/app/src/main/java/com/purecopy/reader/core/text/ChineseConverter.kt
+@@ -184,9 +184,14 @@
+     private val charMap: Map<Char, Char> by lazy {
+         val map = HashMap<Char, Char>(TRADITIONAL_CHARS.length * 2)
+-        val count = minOf(TRADITIONAL_CHARS.length, SIMPLIFIED_CHARS.length)
+-        for (i in 0 until count) {
++        // These two stray entries were inserted into the simplified table and shifted
++        // every subsequent positional mapping. Remove them before building the map.
++        val alignedSimplifiedChars = SIMPLIFIED_CHARS.replace("纮", "").replace("值", "")
++        require(TRADITIONAL_CHARS.length == alignedSimplifiedChars.length) {
++            "TRADITIONAL_CHARS and SIMPLIFIED_CHARS must have the same length"
++        }
++        for (i in TRADITIONAL_CHARS.indices) {
+             val t = TRADITIONAL_CHARS[i]
+-            val s = SIMPLIFIED_CHARS[i]
++            val s = alignedSimplifiedChars[i]
+             if (t != s) map[t] = s
+         }
+         // High-frequency overrides that require unambiguous traditional->simplified forms
+
+diff --git a/app/src/test/java/com/purecopy/reader/ChineseConverterTest.kt b/app/src/test/java/com/purecopy/reader/ChineseConverterTest.kt
+--- a/app/src/test/java/com/purecopy/reader/ChineseConverterTest.kt
++++ b/app/src/test/java/com/purecopy/reader/ChineseConverterTest.kt
+@@ -25,4 +25,20 @@
+         assertEquals("网络", ChineseConverter.toSimplified("網路", enabled = true))
+     }
++
++    @Test
++    fun keepsMappingsAlignedAfterTheFirstStrayEntry() {
++        assertEquals(
++            "纱纸级纷纭素纺索紧紫",
++            ChineseConverter.toSimplified("紗紙級紛紜素紡索緊紫")
++        )
++    }
++
++    @Test
++    fun keepsMappingsAlignedAfterTheSecondStrayEntry() {
++        assertEquals(
++            "阈阌阒板暗闱阔阕阑阇阗",
++            ChineseConverter.toSimplified("閾閿闃闆闇闈闊闋闌闍闐")
++        )
++    }
+ 
+ }
