@@ -119,9 +119,6 @@ jobs:
 
           echo ""
           echo "===== CHECK PATCH ====="
-          # V5 contains a hunk with no leading context line. Git's default
-          # apply mode rejects that valid minimal-context hunk. --unidiff-zero
-          # permits it; the patch still must match the checked-out source.
           git apply --check --unidiff-zero --verbose "$PATCH_FILE"
           echo "PATCH_CHECK=PASS"
 
@@ -147,6 +144,7 @@ jobs:
               app/src/main/java/com/purecopy/reader/core/database/*|\
               app/src/main/java/com/purecopy/reader/core/di/*|\
               app/src/main/java/com/purecopy/reader/core/reader/*|\
+              app/src/main/java/com/purecopy/reader/core/text/*|\
               app/src/main/java/com/purecopy/reader/data/repository/*|\
               app/src/main/java/com/purecopy/reader/feature/reader/novel/*|\
               app/src/test/java/com/purecopy/reader/*|\
@@ -177,7 +175,7 @@ jobs:
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: CopyCopy-scroll-fix-${{ github.sha }}
+          name: CopyCopy-bug-fixes-${{ github.sha }}
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
@@ -191,6 +189,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git commit -m "fix: persist novel scroll reading position"
+          git commit -m "fix: apply reviewed patch"
           git push origin "HEAD:${TARGET_BRANCH}"
-          
