@@ -104,7 +104,7 @@ diff --git a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelRea
 +import androidx.compose.runtime.DisposableEffect
  import androidx.compose.runtime.LaunchedEffect
  import androidx.compose.runtime.collectAsState
-@@ -108,4 +109,6 @@ import com.purecopy.reader.domain.model.NovelChapterContent
+@@ -109,4 +110,6 @@ import com.purecopy.reader.domain.model.NovelChapterContent
  import dagger.hilt.android.lifecycle.HiltViewModel
 +import kotlinx.coroutines.delay
 +import kotlinx.coroutines.flow.collectLatest
@@ -146,7 +146,7 @@ diff --git a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelRea
 +                        vol, resumeOffset, resumeBlockIndex, resumeScrollOffsetPx
 +                    )
                  }
-@@ -177,9 +189,41 @@ class NovelReaderViewModel @Inject constructor(
+@@ -174,9 +186,41 @@ class NovelReaderViewModel @Inject constructor(
          }
      }
  
@@ -192,7 +192,7 @@ diff --git a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelRea
 +        }
 +        persistProgress(vol, safeCharOffset, safeBlockIndex, safeScrollOffset)
 +    }
-@@ -222,6 +266,11 @@ class NovelReaderViewModel @Inject constructor(
+@@ -220,6 +264,11 @@ class NovelReaderViewModel @Inject constructor(
          }
      }
  
@@ -213,14 +213,15 @@ diff --git a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelRea
 +                scrollOffsetPx = scrollOffsetPx,
              )
          }
-@@ -328,6 +379,7 @@ fun NovelReaderScreen(
+@@ -326,6 +377,7 @@ fun NovelReaderScreen(
  
          val pagerState = rememberPagerState(pageCount = { pages.size.coerceAtLeast(1) })
          val scrollState = rememberLazyListState()
 +        var scrollRestoreCompleted by remember(rawContent?.volumeId) { mutableStateOf(false) }
          var currentPageIdx by remember { mutableIntStateOf(0) }
  
-         LaunchedEffect(pages, rawContent?.volumeId, settings.novelPageMode) {
+-        LaunchedEffect(pages, rawContent?.volumeId) {
++        LaunchedEffect(pages, rawContent?.volumeId, settings.novelPageMode) {
 @@ -339,1 +391,1 @@ fun NovelReaderScreen(
 -        LaunchedEffect(pagerState, pages) {
 +        LaunchedEffect(pagerState, pages, settings.novelPageMode) {
@@ -301,14 +302,14 @@ diff --git a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelRea
 +            }
 +        }
 @@ -645,7 +763,7 @@ fun NovelReaderScreen(
-                                  is NovelBlock.Illustration -> targetBlock.charOffset
-                                  else -> displayedBlocks.drop(blockIdx)
-                                      .firstNotNullOfOrNull { (it as? NovelBlock.Paragraph)?.charOffset } ?: 0
-                              }
+                                 is NovelBlock.Illustration -> targetBlock.charOffset
+                                 else -> displayedBlocks.drop(blockIdx)
+                                     .firstNotNullOfOrNull { (it as? NovelBlock.Paragraph)?.charOffset } ?: 0
+                             }
 -                            viewModel.onCharOffsetChanged(offset)
 +                            viewModel.onCharOffsetChanged(offset, blockIdx)
-                          },
-                      )
+                         },
+                     )
 
 diff --git a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelScrollAnchor.kt b/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelScrollAnchor.kt
 new file mode 100644
@@ -470,164 +471,4 @@ new file mode 100644
 +
 +## Product direction
 +
-+This repository is a personal fork of [sui1559/Copycopy](https://github.com/sui1559/Copycopy). The upstream Android app remains the basis for online manga and light-novel reading. This fork adds a local-first library for long-form works, document import, edition management and a shared novel reading engine.
-+
-+Keep the upstream MIT license and notices. The software license does not grant rights to third-party books, images, content services or APIs.
-+
-+## Boundaries
-+
-+- Preserve the existing manga reader and CopyManga online source.
-+- Keep online and local persistence separate; do not overload the online `BookshelfEntity` identity.
-+- Initially keep extensions in the existing `:app` Gradle module. Split modules only after APIs stabilize.
-+- Keep the original application namespace for the first milestones; review application ID changes separately.
-+
-+## Extension packages
-+
-+```text
-+com.purecopy.reader
-+├── core/document          # DOCX / TXT / EPUB readers and parsers
-+├── core/storage           # app-private staging and managed local files
-+├── core/reader/novel      # shared novel layout, paging and anchor logic
-+├── domain/local           # local Book / Edition / Structure / Material models
-+├── data/local             # local repositories and DAOs
-+└── feature
-+    ├── localLibrary       # local works and book details
-+    ├── documentImport     # import review and confirmation
-+    ├── revision           # edition comparison and merge review
-+    └── materials          # outlines, characters and world settings
-+```
-+
-+## Reader model
-+
-+Online and local sources may adapt to one presentation-level reader document model, while retaining separate repositories and source identities. The reader engine owns typography, scroll, paging, progress anchors and layout validation.
-+
-+A reading anchor should include book, edition, chapter, block and character offset. Pixel offset is a secondary hint, never the only identity of a reading location. Both scroll and paged modes must restore the closest logical text location.
-+
-+## Local data model (target)
-+
-+- `local_books`: stable work identity and metadata.
-+- `local_editions`: immutable imported editions and source-file metadata.
-+- `local_structure_nodes`: volume / part / act / chapter tree.
-+- `local_chapters` and `local_content_blocks`: ordered text and illustration content.
-+- `local_reading_anchors` and `local_bookmarks`: reading position and user marks.
-+- `local_book_materials`: outlines, character profiles, world settings and notes.
-+- `import_sessions`: staging, parser version, review state and recovery metadata.
-+- `revision_changes`: chapter- and block-level comparison results.
-+
-+All schema changes require explicit Room migrations. Never use destructive migrations for user data.
-+
-+## Import pipeline
-+
-+```text
-+Document Picker -> app-private staging -> parser -> normalized blocks
-+ -> structure detection -> review -> explicit confirmation -> transactional persistence
-+```
-+
-+Retain original files and immutable editions. Imports must be cancellable and recoverable, including large files. Local reading and import must work without network access.
-+
-+## Backup and privacy
-+
-+Backups should include local metadata, source files, editions, content, materials, bookmarks and reading anchors. Never store account credentials in plain backup JSON. Remote sync must use explicit conflict handling and must not silently overwrite an edition.
-
-diff --git a/docs/extension/ROADMAP.md b/docs/extension/ROADMAP.md
-new file mode 100644
---- /dev/null
-+++ b/docs/extension/ROADMAP.md
-@@ -0,0 +1,56 @@
-+# CopyCopy Extended — Roadmap
-+
-+## Foundation
-+
-+- [x] Confirm the repository is a fork of `sui1559/Copycopy`.
-+- [x] Create `feature/fork-foundation` and add the project start document.
-+- [ ] Add a workflow for reviewed patch application and cloud Android verification.
-+- [ ] Add regular Android CI for pushes and pull requests.
-+
-+## Milestone 1 — Reader regression fixes
-+
-+### NR-001: slide-mode clipping
-+
-+Observed by the app user during real-device use. Source inspection identified risks in the existing paginator: approximate characters-per-line measurement, page-height assumptions that differ from the rendered content area, and paragraph spacing not fully included in split calculations.
-+
-+Acceptance criteria:
-+
-+- Every source text range appears exactly once, in order, across pages.
-+- No page renders beyond its actual available content height.
-+- Tests cover CJK, Latin, mixed text, punctuation, long paragraphs and custom fonts where available.
-+- Font, line-height, margin, viewport and orientation changes preserve the nearest text anchor.
-+
-+### NR-002: scroll-mode progress restore
-+
-+Observed by the app user during real-device use. The current scroll-mode `LazyColumn` does not persist its visible location or restore it from reading history.
-+
-+Acceptance criteria:
-+
-+- Persist a logical text offset and visible block anchor, plus an intra-item pixel hint.
-+- Reopening a chapter restores the same logical location.
-+- Backgrounding and process recreation retain committed progress.
-+- Switching between scroll and paged modes restores approximately the same text.
-+
-+## Milestone 2 — Local library
-+
-+- Add local-work tables without changing online bookshelf keys.
-+- Add local-library views and local work details.
-+- Retain imported originals in app-private storage.
-+- Add DOCX and TXT import, structure preview and confirmation.
-+
-+## Milestone 3 — Import and edition management
-+
-+- Add disk-backed staging, cancellation and import recovery.
-+- Add EPUB after DOCX/TXT are stable.
-+- Detect added, removed and modified chapters.
-+- Support manual chapter-level merge while retaining immutable editions.
-+
-+## Milestone 4 — Materials and backup
-+
-+- Add outlines, character profiles, world settings and author notes.
-+- Add full local-work backup and restore, including content and edition metadata.
-+- Add optional WebDAV transport after local backup/restore is reliable.
-+
-+## Release gate
-+
-+Do not label a build device-verified unless an APK has actually been installed and exercised on an Android device. Reader changes require unit tests, Android lint and manual checks for manga, novel scroll, novel slide/cover, progress restore and typography changes.
-
-diff --git a/docs/extension/UPSTREAM_SYNC.md b/docs/extension/UPSTREAM_SYNC.md
-new file mode 100644
---- /dev/null
-+++ b/docs/extension/UPSTREAM_SYNC.md
-@@ -0,0 +1,35 @@
-+# Upstream Synchronization Policy
-+
-+Upstream: https://github.com/sui1559/Copycopy  
-+Fork: https://github.com/scandium0000/Copycopy  
-+
-+## Rules
-+
-+1. Keep the upstream remote named `upstream` and the fork remote named `origin` in local clones.
-+2. Fetch upstream regularly, but never force-push or hard-reset our `main` to upstream.
-+3. Merge upstream updates into a dedicated sync branch first.
-+4. Review conflicts, run CI and inspect reader, database, network and navigation changes.
-+5. Merge a sync branch into our `main` only after review.
-+6. Keep feature work isolated and merge through pull requests where available.
-+7. Prefer extension packages and adapters over broad edits to upstream files.
-+
-+## Suggested setup (when a local clone is available)
-+
-+```bash
-+git clone https://github.com/scandium0000/Copycopy.git
-+cd Copycopy
-+git remote add upstream https://github.com/sui1559/Copycopy.git
-+git fetch --all --prune
-+git remote -v
-+```
-+
-+## Conflict-prone areas
-+
-+- `feature/main/PureCopyRoot.kt`: navigation and tabs.
-+- `feature/reader/novel/*`: reader and pagination.
-+- `core/database/*`: Room entities, DAOs and migrations.
-+- `core/datastore/*`: settings and defaults.
-+- `data/repository/LibraryRepository.kt`: online library operations.
-+- `app/build.gradle.kts` and `gradle/libs.versions.toml`: dependencies and build configuration.
-+
-+Prefer small, reviewable sync commits. Never overwrite local user data or remove the MIT license.
++This repository is a personal fork of [sui1559/Copycopy](https://github.com/sui1559/Copycopy)
