@@ -25,6 +25,7 @@ jobs:
   apply:
     runs-on: ubuntu-latest
     timeout-minutes: 50
+
     steps:
       - name: Validate inputs
         env:
@@ -32,13 +33,22 @@ jobs:
           PATCH_FILE: ${{ inputs.patch_file }}
         run: |
           set -euo pipefail
+
           git check-ref-format --branch "$TARGET_BRANCH"
+
           case "$PATCH_FILE" in
             patches/incoming/*.patch) ;;
-            *) echo "Patch must be under patches/incoming/ and end in .patch" >&2; exit 1 ;;
+            *)
+              echo "Patch must be under patches/incoming/ and end in .patch" >&2
+              exit 1
+              ;;
           esac
+
           case "$PATCH_FILE" in
-            *".."*) echo "Path traversal is not allowed" >&2; exit 1 ;;
+            *".."*)
+              echo "Path traversal is not allowed" >&2
+              exit 1
+              ;;
           esac
 
       - name: Checkout target branch
@@ -55,10 +65,13 @@ jobs:
           cache: gradle
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
-      - name: Install Android SDK packages
-        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+      - name: Install Android SDK platform and build tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -68,13 +81,17 @@ jobs:
           PATCH_FILE: ${{ inputs.patch_file }}
         run: |
           set -euo pipefail
+
           test -f "$PATCH_FILE"
+
           git apply --check "$PATCH_FILE"
           git apply "$PATCH_FILE"
           git diff --check
+
           git add -A
 
           changed_files="$(git diff --cached --name-only)"
+
           if [ -z "$changed_files" ]; then
             echo "Patch produced no staged changes."
             exit 1
@@ -101,9 +118,6 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Make Gradle wrapper executable
-        run: chmod +x ./gradlew
-
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
 
@@ -126,7 +140,10 @@ jobs:
           TARGET_BRANCH: ${{ inputs.target_branch }}
         run: |
           set -euo pipefail
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git commit -m "fix: persist novel scroll reading position"
+
           git push origin "HEAD:${TARGET_BRANCH}"
