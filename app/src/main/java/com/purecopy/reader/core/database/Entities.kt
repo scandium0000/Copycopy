@@ -1,5 +1,6 @@
 package com.purecopy.reader.core.database
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import kotlinx.serialization.Serializable
@@ -41,6 +42,10 @@ data class ReadingHistoryEntity(
     val chapterId: String,
     val chapterName: String,
     val position: Int = 0,
+    @ColumnInfo(defaultValue = "0")
+    val anchorBlockIndex: Int = 0,
+    @ColumnInfo(defaultValue = "0")
+    val scrollOffsetPx: Int = 0,
     val readAt: Long = System.currentTimeMillis(),
 )
 
