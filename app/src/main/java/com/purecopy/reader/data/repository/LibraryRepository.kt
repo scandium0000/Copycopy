@@ -93,6 +93,8 @@ class LibraryRepository @Inject constructor(
         chapterId: String,
         chapterName: String,
         position: Int,
+        anchorBlockIndex: Int = 0,
+        scrollOffsetPx: Int = 0,
     ) {
         val now = System.currentTimeMillis()
         historyDao.upsert(
@@ -105,6 +107,8 @@ class LibraryRepository @Inject constructor(
                 chapterId = chapterId,
                 chapterName = chapterName,
                 position = position,
+                anchorBlockIndex = anchorBlockIndex,
+                scrollOffsetPx = scrollOffsetPx,
                 readAt = now,
             )
         )

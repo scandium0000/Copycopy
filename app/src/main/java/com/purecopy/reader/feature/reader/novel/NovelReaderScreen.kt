@@ -59,6 +59,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -107,6 +108,8 @@ import com.purecopy.reader.domain.model.ContentType
 import com.purecopy.reader.domain.model.NovelBlock
 import com.purecopy.reader.domain.model.NovelChapterContent
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -123,6 +126,8 @@ data class NovelReaderUiState(
     val isLoading: Boolean = true,
     val content: NovelChapterContent? = null,
     val charOffset: Int = 0,
+    val anchorBlockIndex: Int = 0,
+    val scrollOffsetPx: Int = 0,
     val error: String? = null,
 )
 
@@ -149,7 +154,10 @@ class NovelReaderViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
             val history = libraryRepository.getHistoryItem(ContentType.NOVEL, pathWord)
-            val resumeOffset = if (history?.chapterId == volumeId) history.position else 0
+            val resumeHistory = history?.takeIf { it.chapterId == volumeId }
+            val resumeOffset = resumeHistory?.position ?: 0
+            val resumeBlockIndex = resumeHistory?.anchorBlockIndex ?: 0
+            val resumeScrollOffsetPx = resumeHistory?.scrollOffsetPx ?: 0
 
             runCatching { libraryRepository.loadNovelVolumeOfflineFirst(pathWord, volumeId) }
                 .onSuccess { vol ->
@@ -158,10 +166,14 @@ class NovelReaderViewModel @Inject constructor(
                             isLoading = false,
                             content = vol,
                             charOffset = resumeOffset,
+                            anchorBlockIndex = resumeBlockIndex,
+                            scrollOffsetPx = resumeScrollOffsetPx,
                             error = null,
                         )
                     }
-                    persistProgress(vol, resumeOffset)
+                    persistProgress(
+                        vol, resumeOffset, resumeBlockIndex, resumeScrollOffsetPx
+                    )
                 }
                 .onFailure { err ->
                     _uiState.update {
@@ -174,12 +186,43 @@ class NovelReaderViewModel @Inject constructor(
         }
     }
 
-    fun onCharOffsetChanged(offset: Int) {
+    fun onCharOffsetChanged(offset: Int, anchorBlockIndex: Int? = null) {
         val vol = _uiState.value.content ?: return
         val safe = offset.coerceAtLeast(0)
-        if (_uiState.value.charOffset == safe) return
-        _uiState.update { it.copy(charOffset = safe) }
-        persistProgress(vol, safe)
+        val safeBlockIndex = (anchorBlockIndex ?: _uiState.value.anchorBlockIndex).coerceAtLeast(0)
+        if (_uiState.value.charOffset == safe &&
+            _uiState.value.anchorBlockIndex == safeBlockIndex &&
+            _uiState.value.scrollOffsetPx == 0
+        ) return
+        _uiState.update {
+            it.copy(
+                charOffset = safe,
+                anchorBlockIndex = safeBlockIndex,
+                scrollOffsetPx = 0,
+            )
+        }
+        persistProgress(vol, safe, safeBlockIndex, 0)
+    }
+
+    fun onScrollAnchorChanged(blockIndex: Int, charOffset: Int, scrollOffsetPx: Int) {
+        val vol = _uiState.value.content ?: return
+        val safeBlockIndex = blockIndex.coerceAtLeast(0)
+        val safeCharOffset = charOffset.coerceAtLeast(0)
+        val safeScrollOffset = scrollOffsetPx.coerceAtLeast(0)
+        val current = _uiState.value
+        if (current.anchorBlockIndex == safeBlockIndex &&
+            current.charOffset == safeCharOffset &&
+            current.scrollOffsetPx == safeScrollOffset
+        ) return
+
+        _uiState.update {
+            it.copy(
+                anchorBlockIndex = safeBlockIndex,
+                charOffset = safeCharOffset,
+                scrollOffsetPx = safeScrollOffset,
+            )
+        }
+        persistProgress(vol, safeCharOffset, safeBlockIndex, safeScrollOffset)
     }
 
     fun goPrevVolume() {
@@ -220,7 +263,12 @@ class NovelReaderViewModel @Inject constructor(
         }
     }
 
-    private fun persistProgress(vol: NovelChapterContent, offset: Int) {
+    private fun persistProgress(
+        vol: NovelChapterContent,
+        offset: Int,
+        anchorBlockIndex: Int,
+        scrollOffsetPx: Int,
+    ) {
         viewModelScope.launch {
             libraryRepository.recordReadProgress(
                 type = ContentType.NOVEL,
@@ -230,6 +278,8 @@ class NovelReaderViewModel @Inject constructor(
                 chapterId = vol.volumeId,
                 chapterName = vol.volumeName,
                 position = offset,
+                anchorBlockIndex = anchorBlockIndex,
+                scrollOffsetPx = scrollOffsetPx,
             )
         }
     }
@@ -326,9 +376,10 @@ fun NovelReaderScreen(
 
         val pagerState = rememberPagerState(pageCount = { pages.size.coerceAtLeast(1) })
         val scrollState = rememberLazyListState()
+        var scrollRestoreCompleted by remember(rawContent?.volumeId) { mutableStateOf(false) }
         var currentPageIdx by remember { mutableIntStateOf(0) }
 
-        LaunchedEffect(pages, rawContent?.volumeId) {
+        LaunchedEffect(pages, rawContent?.volumeId, settings.novelPageMode) {
             if (pages.isNotEmpty() && settings.novelPageMode != NovelPageMode.SCROLL) {
                 val target = NovelPaginator.findPageIndexForOffset(pages, state.charOffset)
                 pagerState.scrollToPage(target)
@@ -336,14 +387,80 @@ fun NovelReaderScreen(
             }
         }
 
-        LaunchedEffect(pagerState, pages) {
+        LaunchedEffect(pagerState, pages, settings.novelPageMode) {
             if (settings.novelPageMode == NovelPageMode.SCROLL) return@LaunchedEffect
             snapshotFlow { pagerState.currentPage }
                 .distinctUntilChanged()
                 .collect { pageIdx ->
                     currentPageIdx = pageIdx
-                    pages.getOrNull(pageIdx)?.let { viewModel.onCharOffsetChanged(it.startCharOffset) }
+                    pages.getOrNull(pageIdx)?.let { page ->
+                        val blockIndex = findNovelBlockIndexForOffset(displayedBlocks, page.startCharOffset)
+                        viewModel.onCharOffsetChanged(page.startCharOffset, blockIndex)
+                    }
                 }
+        }
+
+        LaunchedEffect(rawContent?.volumeId, settings.novelPageMode, displayedBlocks) {
+            if (settings.novelPageMode != NovelPageMode.SCROLL ||
+                rawContent == null || displayedBlocks.isEmpty()
+            ) return@LaunchedEffect
+
+            scrollRestoreCompleted = false
+            val savedBlockIndex = state.anchorBlockIndex.takeIf { index ->
+                index in 0..displayedBlocks.size &&
+                    novelCharOffsetAtBlockIndex(displayedBlocks, index) == state.charOffset
+            }
+            val targetIndex = savedBlockIndex
+                ?: findNovelBlockIndexForOffset(displayedBlocks, state.charOffset)
+            scrollState.scrollToItem(targetIndex, state.scrollOffsetPx.coerceAtLeast(0))
+            scrollRestoreCompleted = true
+        }
+
+        LaunchedEffect(
+            scrollState,
+            rawContent?.volumeId,
+            settings.novelPageMode,
+            scrollRestoreCompleted,
+            displayedBlocks,
+        ) {
+            if (settings.novelPageMode != NovelPageMode.SCROLL ||
+                !scrollRestoreCompleted || rawContent == null || displayedBlocks.isEmpty()
+            ) return@LaunchedEffect
+
+            snapshotFlow {
+                scrollState.firstVisibleItemIndex to scrollState.firstVisibleItemScrollOffset
+            }
+                .distinctUntilChanged()
+                .collectLatest { (visibleIndex, visibleOffsetPx) ->
+                    delay(300)
+                    val safeIndex = visibleIndex.coerceIn(0, displayedBlocks.size)
+                    val safeOffsetPx = if (safeIndex == displayedBlocks.size) 0 else visibleOffsetPx
+                    val charOffset = novelCharOffsetAtBlockIndex(displayedBlocks, safeIndex)
+                    viewModel.onScrollAnchorChanged(safeIndex, charOffset, safeOffsetPx)
+                }
+        }
+
+        DisposableEffect(
+            scrollState,
+            rawContent?.volumeId,
+            settings.novelPageMode,
+            scrollRestoreCompleted,
+            displayedBlocks,
+        ) {
+            onDispose {
+                if (settings.novelPageMode == NovelPageMode.SCROLL &&
+                    scrollRestoreCompleted && rawContent != null && displayedBlocks.isNotEmpty()
+                ) {
+                    val safeIndex = scrollState.firstVisibleItemIndex.coerceIn(0, displayedBlocks.size)
+                    val safeOffsetPx = if (safeIndex == displayedBlocks.size) 0
+                    else scrollState.firstVisibleItemScrollOffset
+                    viewModel.onScrollAnchorChanged(
+                        safeIndex,
+                        novelCharOffsetAtBlockIndex(displayedBlocks, safeIndex),
+                        safeOffsetPx,
+                    )
+                }
+            }
         }
 
         fun stepPage(delta: Int) {
@@ -646,7 +763,7 @@ fun NovelReaderScreen(
                                 else -> displayedBlocks.drop(blockIdx)
                                     .firstNotNullOfOrNull { (it as? NovelBlock.Paragraph)?.charOffset } ?: 0
                             }
-                            viewModel.onCharOffsetChanged(offset)
+                            viewModel.onCharOffsetChanged(offset, blockIdx)
                         },
                     )
                     HorizontalDivider()

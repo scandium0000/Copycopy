@@ -2,6 +2,7 @@ package com.purecopy.reader.core.di
 
 import android.content.Context
 import androidx.room.Room
+import com.purecopy.reader.core.database.MIGRATION_1_2
 import com.purecopy.reader.core.database.BookshelfDao
 import com.purecopy.reader.core.database.DownloadTaskDao
 import com.purecopy.reader.core.database.PureCopyDatabase
@@ -27,7 +28,9 @@ object DatabaseModule {
             context,
             PureCopyDatabase::class.java,
             "purecopy.db",
-        ).fallbackToDestructiveMigration().build()
+        )
+            .addMigrations(MIGRATION_1_2)
+            .build()
     }
 
     @Provides
