@@ -1,0 +1,1329 @@
+diff --git a/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt b/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt
+index 323af28..78c1334 100644
+--- a/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt
++++ b/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt
+@@ -131,6 +131,50 @@ class LocalLibraryMigrationTest {
+         )
+     }
+ 
++    @Test
++    fun migration3To4RewritesDuplicateAndBlankLegacyHashes() = runBlocking {
++        val version4 = openLatestDatabase()
++        val raw = version4.openHelper.writableDatabase
++        raw.execSQL("DROP INDEX IF EXISTS `index_local_books_sha256`")
++
++        fun insert(bookId: String, hash: String) {
++            raw.execSQL(
++                """INSERT INTO local_books (
++                    bookId, title, author, format, originalFileName, storageRelativePath,
++                    coverRelativePath, fileSizeBytes, sha256, parseStatus, parserVersion,
++                    importedAt, updatedAt, lastOpenedAt
++                ) VALUES (?, ?, '', 'TXT', ?, ?, '', 5, ?, 'READY', 1, 100, 100, 0)""".trimIndent(),
++                arrayOf<Any?>(bookId, bookId, "$bookId.txt", "library/$bookId/original/source.txt", hash),
++            )
++        }
++
++        insert("duplicate-one", "repeated-legacy-hash")
++        insert("duplicate-two", "repeated-legacy-hash")
++        insert("empty-hash", "")
++        insert("valid-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
++        raw.execSQL("PRAGMA user_version = 3")
++        version4.close()
++        database = null
++
++        val migrated = Room.databaseBuilder(
++            context,
++            PureCopyDatabase::class.java,
++            databaseName,
++        )
++            .addMigrations(MIGRATION_3_4)
++            .allowMainThreadQueries()
++            .build()
++        database = migrated
++
++        assertEquals("legacy:duplicate-one", migrated.localBookDao().getById("duplicate-one")?.sha256)
++        assertEquals("legacy:duplicate-two", migrated.localBookDao().getById("duplicate-two")?.sha256)
++        assertEquals("legacy:empty-hash", migrated.localBookDao().getById("empty-hash")?.sha256)
++        assertEquals(
++            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
++            migrated.localBookDao().getById("valid-hash")?.sha256,
++        )
++    }
++
+     @Test
+     fun uniqueHashIndexPreventsConcurrentDuplicateRegistration() = runBlocking {
+         val migrated = openLatestDatabase()
+diff --git a/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryDaos.kt b/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryDaos.kt
+index 4aa16a1..2a15af9 100644
+--- a/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryDaos.kt
++++ b/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryDaos.kt
+@@ -12,6 +12,9 @@ interface LocalBookDao {
+     @Query("SELECT * FROM local_books ORDER BY lastOpenedAt DESC, importedAt DESC")
+     fun observeAll(): Flow<List<LocalBookEntity>>
+ 
++    @Query("UPDATE local_books SET title = :title, author = :author, updatedAt = :updatedAt WHERE bookId = :bookId")
++    suspend fun updateMetadata(bookId: String, title: String, author: String, updatedAt: Long)
++
+     @Query("SELECT * FROM local_books WHERE bookId = :bookId LIMIT 1")
+     suspend fun getById(bookId: String): LocalBookEntity?
+ 
+@@ -71,12 +74,18 @@ interface LocalAssetDao {
+ 
+ @Dao
+ interface LocalImportJobDao {
++    @Query("SELECT * FROM local_import_jobs ORDER BY updatedAt DESC")
++    fun observeAll(): Flow<List<LocalImportJobEntity>>
++
+     @Query("SELECT * FROM local_import_jobs WHERE jobId = :jobId LIMIT 1")
+     suspend fun getById(jobId: String): LocalImportJobEntity?
+ 
+     @Query("SELECT * FROM local_import_jobs WHERE bookId = :bookId ORDER BY createdAt DESC")
+     fun observeForBook(bookId: String): Flow<List<LocalImportJobEntity>>
+ 
++    @Query("SELECT * FROM local_import_jobs WHERE bookId = :bookId ORDER BY createdAt DESC")
++    suspend fun getForBook(bookId: String): List<LocalImportJobEntity>
++
+     @Query("SELECT * FROM local_import_jobs WHERE status IN ('QUEUED', 'COPYING', 'PARSING') ORDER BY createdAt ASC")
+     suspend fun getRecoverableJobs(): List<LocalImportJobEntity>
+ 
+diff --git a/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryEntities.kt b/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryEntities.kt
+index 0e3f0a9..a64be42 100644
+--- a/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryEntities.kt
++++ b/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryEntities.kt
+@@ -122,11 +122,11 @@ data class LocalImportJobEntity(
+ data class LocalReadingProgressEntity(
+     @PrimaryKey val bookId: String,
+     val chapterId: String,
+-    /** CHAR_OFFSET for reflowable text, PAGE_INDEX for fixed-page content. */
++    /** ANCHOR_BLOCK for the current reflowable reader, PAGE_INDEX for fixed pages. */
+     val positionKind: String,
+     /** Canonical source-text offset, not a screen/display-text offset. */
+     val charOffset: Int,
+-    /** Source-order page index for manga/PDF; ignored when positionKind is CHAR_OFFSET. */
++    /** Source-order page index for fixed-page content; ignored for block-anchored text. */
+     val pageIndex: Int,
+     val anchorBlockIndex: Int,
+     val scrollOffsetPx: Int,
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt
+index 44c4113..602c01a 100644
+--- a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt
+@@ -127,8 +127,10 @@ class LocalBookImportManager @Inject constructor(
+     suspend fun recoverPendingJobs() {
+         val jobDao = database.localImportJobDao()
+         for (job in jobDao.getRecoverableJobs()) {
+-            // The import + parser chain is persisted by WorkManager; do not enqueue a second copy.
+-            if (job.status == LocalBookImportState.JOB_PARSING) continue
++            if (job.status == LocalBookImportState.JOB_PARSING) {
++                recoverParseWork(job)
++                continue
++            }
+             val uri = runCatching { Uri.parse(job.sourceUri) }.getOrNull()
+             val book = database.localBookDao().getById(job.bookId)
+             val format = book?.format?.let { runCatching { LocalBookFormat.valueOf(it) }.getOrNull() }
+@@ -174,6 +176,64 @@ class LocalBookImportManager @Inject constructor(
+         }
+     }
+ 
++
++    /**
++     * A process can die after the copy stage commits PARSING but before the parser reaches a
++     * terminal Room update. Reconcile WorkManager's unique chain instead of leaving a permanent
++     * spinner when that chain has already failed or disappeared.
++     */
++    private suspend fun recoverParseWork(job: LocalImportJobEntity) {
++        val jobDao = database.localImportJobDao()
++        val workName = LocalBookImportState.uniqueWorkName(job.jobId)
++        val workInfos = runCatching {
++            workManager.getWorkInfosForUniqueWork(workName).get(2, TimeUnit.SECONDS)
++        }.getOrNull()
++        if (workInfos?.any { !it.state.isFinished } == true) return
++
++        val book = database.localBookDao().getById(job.bookId)
++        val format = book?.format?.let { runCatching { LocalBookFormat.valueOf(it) }.getOrNull() }
++        val copiedOriginal = if (format != null) {
++            runCatching {
++                fileStore.inspectExistingOriginal(book.bookId, book.originalFileName, format)
++            }.getOrNull()
++        } else null
++
++        if (book == null || copiedOriginal == null) {
++            val now = System.currentTimeMillis()
++            database.withTransaction {
++                jobDao.updateProgress(
++                    jobId = job.jobId,
++                    sourceUri = "",
++                    status = LocalBookImportState.JOB_FAILED,
++                    stage = LocalBookImportState.STAGE_FAILED,
++                    bytesCopied = job.bytesCopied,
++                    totalBytes = job.totalBytes,
++                    errorCode = "PARSE_RECOVERY_SOURCE_MISSING",
++                    errorMessage = "解析任务中断且原始文件不可用，请重新导入",
++                    updatedAt = now,
++                )
++                database.localBookDao().updateParseStatus(
++                    job.bookId,
++                    LocalBookImportState.PARSE_FAILED,
++                    now,
++                )
++            }
++            if (job.sourceUri.isNotBlank()) {
++                runCatching { Uri.parse(job.sourceUri) }.getOrNull()?.let(::releaseReadPermission)
++            }
++            return
++        }
++
++        val request = OneTimeWorkRequestBuilder<LocalBookParseWorker>()
++            .setInputData(
++                Data.Builder().putString(LocalBookParseWorker.KEY_JOB_ID, job.jobId).build(),
++            )
++            .addTag("local-book-parse:${job.jobId}")
++            .build()
++        // KEEP is important if the earlier work-info query failed while a chain is still active.
++        workManager.beginUniqueWork(workName, ExistingWorkPolicy.KEEP, request).enqueue()
++    }
++
+     fun enqueueUnique(jobId: String) {
+         val request = OneTimeWorkRequestBuilder<LocalBookImportWorker>()
+             .setInputData(Data.Builder().putString(LocalBookImportWorker.KEY_JOB_ID, jobId).build())
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookLibraryManager.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookLibraryManager.kt
+new file mode 100644
+index 0000000..e7ee679
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookLibraryManager.kt
+@@ -0,0 +1,127 @@
++package com.purecopy.reader.data.repository.local
++
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import androidx.room.withTransaction
++import androidx.work.ExistingWorkPolicy
++import androidx.work.OneTimeWorkRequestBuilder
++import androidx.work.Operation
++import androidx.work.WorkManager
++import androidx.work.workDataOf
++import com.purecopy.reader.core.database.LocalImportJobEntity
++import com.purecopy.reader.core.database.PureCopyDatabase
++import com.purecopy.reader.data.repository.local.parser.LocalBookContentStore
++import com.purecopy.reader.data.repository.local.parser.LocalBookParseWorker
++import dagger.hilt.android.qualifiers.ApplicationContext
++import java.util.UUID
++import javax.inject.Inject
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import java.util.concurrent.TimeUnit
++import javax.inject.Singleton
++
++/** Owns user-visible local-library operations that span Room, WorkManager, and private files. */
++@Singleton
++class LocalBookLibraryManager @Inject constructor(
++    @ApplicationContext private val context: Context,
++    private val database: PureCopyDatabase,
++    private val fileStore: LocalBookFileStore,
++    private val contentStore: LocalBookContentStore,
++) {
++    suspend fun updateMetadata(bookId: String, title: String, author: String) {
++        val safeTitle = title.trim().take(180)
++        val safeAuthor = author.trim().take(120)
++        require(safeTitle.isNotBlank()) { "书名不能为空" }
++        require(database.localBookDao().getById(bookId) != null) { "本地书籍不存在" }
++        database.localBookDao().updateMetadata(bookId, safeTitle, safeAuthor, System.currentTimeMillis())
++    }
++
++    /** Re-runs parsing from the already copied original without asking the user to select it again. */
++    suspend fun retryParsing(bookId: String) {
++        val book = database.localBookDao().getById(bookId) ?: error("本地书籍不存在")
++        val original = contentStore.resolve(book.storageRelativePath)
++        require(original.isFile && original.length() > 0L) { "原始文件缺失，请重新导入" }
++        require(book.sha256.matches(Regex("[0-9a-f]{64}"))) { "原始文件尚未完成复制" }
++        val now = System.currentTimeMillis()
++        val jobId = UUID.randomUUID().toString()
++        val job = LocalImportJobEntity(
++            jobId = jobId,
++            bookId = bookId,
++            sourceDisplayName = book.originalFileName,
++            sourceUri = "",
++            status = LocalBookImportState.JOB_PARSING,
++            stage = LocalBookImportState.STAGE_PARSING,
++            bytesCopied = book.fileSizeBytes,
++            totalBytes = book.fileSizeBytes,
++            errorCode = "",
++            errorMessage = "",
++            createdAt = now,
++            updatedAt = now,
++        )
++        database.withTransaction {
++            database.localImportJobDao().upsert(job)
++            database.localBookDao().updateParseStatus(bookId, LocalBookImportState.PARSE_PARSING, now)
++        }
++        val request = OneTimeWorkRequestBuilder<LocalBookParseWorker>()
++            .setInputData(workDataOf(LocalBookParseWorker.KEY_JOB_ID to jobId))
++            .addTag("local-book-parse:$jobId")
++            .build()
++        WorkManager.getInstance(context).beginUniqueWork(
++            LocalBookImportState.uniqueWorkName(jobId),
++            ExistingWorkPolicy.KEEP,
++            request,
++        ).enqueue()
++    }
++
++    /** Cancels active work, removes private files, then cascades the Room rows. */
++    suspend fun deleteBook(bookId: String) {
++        require(database.localBookDao().getById(bookId) != null) { "本地书籍不存在" }
++        val jobs = database.localImportJobDao().getForBook(bookId)
++        val workManager = WorkManager.getInstance(context)
++        jobs.forEach { job ->
++            val workName = LocalBookImportState.uniqueWorkName(job.jobId)
++            val cancellation = workManager.cancelUniqueWork(workName)
++            awaitWorkStopped(workManager, workName, cancellation)
++            if (job.sourceUri.isNotBlank()) {
++                runCatching {
++                    val uri = Uri.parse(job.sourceUri)
++                    if (uri.scheme == "content") {
++                        context.contentResolver.releasePersistableUriPermission(
++                            uri,
++                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
++                        )
++                    }
++                }
++            }
++        }
++        if (!fileStore.deleteBookDirectory(bookId)) {
++            throw IllegalStateException("无法清理书籍文件，请稍后重试")
++        }
++        database.withTransaction {
++            database.localBookDao().deleteById(bookId)
++        }
++    }
++
++    private suspend fun awaitWorkStopped(
++        workManager: WorkManager,
++        workName: String,
++        cancellation: Operation,
++    ) {
++        withContext(Dispatchers.IO) {
++            // Wait until WorkManager has committed the cancellation request before observing states.
++            cancellation.result.get(5, TimeUnit.SECONDS)
++            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
++            while (true) {
++                val remaining = deadline - System.nanoTime()
++                if (remaining <= 0L) break
++                val timeout = minOf(remaining, TimeUnit.SECONDS.toNanos(1))
++                val infos = workManager.getWorkInfosForUniqueWork(workName)
++                    .get(timeout, TimeUnit.NANOSECONDS)
++                if (infos.isEmpty() || infos.all { it.state.isFinished }) return@withContext
++                Thread.sleep(100L)
++            }
++            throw IllegalStateException("后台导入任务仍在停止，请稍后重试删除")
++        }
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParseWorker.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParseWorker.kt
+index daced8d..f72f5ae 100644
+--- a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParseWorker.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParseWorker.kt
+@@ -80,9 +80,10 @@ class LocalBookParseWorker @AssistedInject constructor(
+             errorMessage = "",
+             updatedAt = now,
+         )
+-        setForeground(foregroundInfo(job.sourceDisplayName, jobId, 0, 0))
+-
+         return try {
++            // Foreground promotion can fail on some platform states. Keep it inside the guarded
++            // block so the durable Room job is marked failed instead of remaining PARSING forever.
++            setForeground(foregroundInfo(job.sourceDisplayName, jobId, 0, 0))
+             // Remove any abandoned parser output from a previous attempt before rebuilding it.
+             val cleaned = withContext(Dispatchers.IO) {
+                 contentStore.deleteVersion(book.bookId, book.parserVersion)
+@@ -121,10 +122,19 @@ class LocalBookParseWorker @AssistedInject constructor(
+                 database.localAssetDao().deleteForBook(book.bookId)
+                 database.localChapterDao().upsertAll(entities)
+                 if (result.assets.isNotEmpty()) database.localAssetDao().upsertAll(result.assets)
++                val latestBook = bookDao.getById(book.bookId)
++                    ?: throw IllegalStateException("本地书籍记录不存在")
++                val (finalTitle, finalAuthor) = mergeLocalBookParsedMetadata(
++                    currentTitle = latestBook.title,
++                    currentAuthor = latestBook.author,
++                    originalFileName = latestBook.originalFileName,
++                    parsedTitle = result.title,
++                    parsedAuthor = result.author,
++                )
+                 bookDao.upsert(
+-                    book.copy(
+-                        title = result.title.ifBlank { book.title },
+-                        author = result.author,
++                    latestBook.copy(
++                        title = finalTitle,
++                        author = finalAuthor,
+                         parseStatus = LocalBookImportState.PARSE_READY,
+                         updatedAt = completedAt,
+                     ),
+@@ -141,13 +151,17 @@ class LocalBookParseWorker @AssistedInject constructor(
+                     updatedAt = completedAt,
+                 )
+             }
+-            setProgress(
+-                workDataOf(
+-                    KEY_CHAPTER_COUNT to entities.size,
+-                    KEY_ASSET_COUNT to result.assets.size,
+-                    KEY_BOOK_ID to book.bookId,
+-                ),
+-            )
++            // WorkManager progress is advisory; it must not undo an already committed parse if
++            // its progress database update fails after the Room transaction succeeds.
++            runCatching {
++                setProgress(
++                    workDataOf(
++                        KEY_CHAPTER_COUNT to entities.size,
++                        KEY_ASSET_COUNT to result.assets.size,
++                        KEY_BOOK_ID to book.bookId,
++                    ),
++                )
++            }
+             Result.success(workDataOf(KEY_BOOK_ID to book.bookId))
+         } catch (cancelled: CancellationException) {
+             throw cancelled
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParsedMetadata.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParsedMetadata.kt
+new file mode 100644
+index 0000000..1ab217a
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParsedMetadata.kt
+@@ -0,0 +1,24 @@
++package com.purecopy.reader.data.repository.local.parser
++
++import com.purecopy.reader.data.repository.local.LocalBookFileName
++
++/**
++ * Parser metadata fills the filename-derived defaults, but never overwrites a user's explicit
++ * title or author edits made while the background parser was running.
++ */
++internal fun mergeLocalBookParsedMetadata(
++    currentTitle: String,
++    currentAuthor: String,
++    originalFileName: String,
++    parsedTitle: String,
++    parsedAuthor: String,
++): Pair<String, String> {
++    val suggestedTitle = LocalBookFileName.suggestedTitle(originalFileName)
++    val finalTitle = if (currentTitle != suggestedTitle) {
++        currentTitle
++    } else {
++        parsedTitle.trim().ifBlank { currentTitle }
++    }
++    val finalAuthor = currentAuthor.trim().ifBlank { parsedAuthor.trim() }
++    return finalTitle to finalAuthor
++}
+diff --git a/app/src/main/java/com/purecopy/reader/feature/bookshelf/BookshelfScreen.kt b/app/src/main/java/com/purecopy/reader/feature/bookshelf/BookshelfScreen.kt
+index b165116..a1bc070 100644
+--- a/app/src/main/java/com/purecopy/reader/feature/bookshelf/BookshelfScreen.kt
++++ b/app/src/main/java/com/purecopy/reader/feature/bookshelf/BookshelfScreen.kt
+@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+ import androidx.compose.foundation.lazy.grid.items
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.rounded.CloudDownload
++import androidx.compose.material.icons.rounded.FolderOpen
+ import androidx.compose.material.icons.rounded.Refresh
+ import androidx.compose.material3.ExperimentalMaterial3Api
+ import androidx.compose.material3.Icon
+@@ -129,6 +130,7 @@ class BookshelfViewModel @Inject constructor(
+ @Composable
+ fun BookshelfScreen(
+     onOpenDetail: (ContentType, String) -> Unit,
++    onOpenLocalLibrary: () -> Unit,
+     viewModel: BookshelfViewModel = hiltViewModel(),
+ ) {
+     val state by viewModel.uiState.collectAsState()
+@@ -154,6 +156,9 @@ fun BookshelfScreen(
+                     )
+                 },
+                 actions = {
++                    IconButton(onClick = onOpenLocalLibrary) {
++                        Icon(Icons.Rounded.FolderOpen, contentDescription = "打开本地书库")
++                    }
+                     if (isLoggedIn) {
+                         IconButton(
+                             onClick = viewModel::syncRemoteCollections,
+diff --git a/app/src/main/java/com/purecopy/reader/feature/local/LocalBookReaderScreen.kt b/app/src/main/java/com/purecopy/reader/feature/local/LocalBookReaderScreen.kt
+new file mode 100644
+index 0000000..fe8e059
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/feature/local/LocalBookReaderScreen.kt
+@@ -0,0 +1,193 @@
++package com.purecopy.reader.feature.local
++
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.PaddingValues
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.itemsIndexed
++import androidx.compose.foundation.lazy.rememberLazyListState
++import androidx.compose.material3.Button
++import androidx.compose.material3.CircularProgressIndicator
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.ModalBottomSheet
++import androidx.compose.material3.Scaffold
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.material3.TopAppBar
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.runtime.snapshotFlow
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.dp
++import androidx.hilt.navigation.compose.hiltViewModel
++import coil3.compose.SubcomposeAsyncImage
++import com.purecopy.reader.domain.model.NovelBlock
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.drop
++import kotlinx.coroutines.flow.collect
++
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++fun LocalBookReaderScreen(
++    bookId: String,
++    onBack: () -> Unit,
++    viewModel: LocalBookReaderViewModel = hiltViewModel(),
++) {
++    val state by viewModel.state.collectAsState()
++    var showContents by remember { mutableStateOf(false) }
++    val listState = rememberLazyListState()
++
++    LaunchedEffect(bookId) { viewModel.open(bookId) }
++    LaunchedEffect(state.selectedIndex) {
++        listState.scrollToItem(0)
++    }
++    LaunchedEffect(state.content, state.resumeIndex, state.resumeOffset) {
++        if (state.content != null) {
++            val lastIndex = when (val content = state.content) {
++                is LocalReaderContent.Novel -> (content.value.blocks.size - 1).coerceAtLeast(0)
++                is LocalReaderContent.Manga -> (content.value.pages.size - 1).coerceAtLeast(0)
++                null -> 0
++            }
++            listState.scrollToItem(state.resumeIndex.coerceIn(0, lastIndex), state.resumeOffset.coerceAtLeast(0))
++        }
++    }
++    LaunchedEffect(state.selectedIndex, state.content) {
++        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
++            .drop(1)
++            .distinctUntilChanged()
++            .collect { (index, offset) -> viewModel.savePosition(index, offset) }
++    }
++
++    Scaffold(
++        topBar = {
++            TopAppBar(
++                title = {
++                    Column {
++                        Text(state.book?.title ?: "本地阅读")
++                        state.chapters.getOrNull(state.selectedIndex)?.let {
++                            Text(it.title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++                        }
++                    }
++                },
++                navigationIcon = { TextButton(onClick = onBack) { Text("返回") } },
++                actions = { TextButton(onClick = { showContents = true }, enabled = state.chapters.isNotEmpty()) { Text("目录") } },
++            )
++        },
++        bottomBar = {
++            if (state.chapters.isNotEmpty()) {
++                Row(
++                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
++                    verticalAlignment = Alignment.CenterVertically,
++                    horizontalArrangement = Arrangement.SpaceBetween,
++                ) {
++                    TextButton(onClick = { viewModel.selectChapter(state.selectedIndex - 1) }, enabled = state.selectedIndex > 0) { Text("上一章") }
++                    Text("${state.selectedIndex + 1} / ${state.chapters.size}", style = MaterialTheme.typography.labelMedium)
++                    TextButton(onClick = { viewModel.selectChapter(state.selectedIndex + 1) }, enabled = state.selectedIndex < state.chapters.lastIndex) { Text("下一章") }
++                }
++            }
++        },
++    ) { padding ->
++        when {
++            state.loading -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
++            state.error != null -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
++                Text(state.error ?: "读取失败", color = MaterialTheme.colorScheme.error)
++            }
++            state.content is LocalReaderContent.Novel -> {
++                val content = state.content as LocalReaderContent.Novel
++                LazyColumn(
++                    state = listState,
++                    modifier = Modifier.fillMaxSize().padding(padding),
++                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 18.dp),
++                    verticalArrangement = Arrangement.spacedBy(14.dp),
++                ) {
++                    itemsIndexed(content.value.blocks) { index, block ->
++                        when (block) {
++                            is NovelBlock.Heading -> Text(
++                                block.title,
++                                style = MaterialTheme.typography.titleLarge,
++                                fontWeight = FontWeight.Bold,
++                                modifier = Modifier.padding(top = 18.dp, bottom = 4.dp),
++                            )
++                            is NovelBlock.Paragraph -> Text(
++                                block.text,
++                                style = MaterialTheme.typography.bodyLarge,
++                                lineHeight = MaterialTheme.typography.bodyLarge.lineHeight * 1.45f,
++                            )
++                            is NovelBlock.Illustration -> {
++                                val file = content.illustrationFiles[index]
++                                if (file != null && file.isFile) {
++                                    SubcomposeAsyncImage(
++                                        model = file,
++                                        contentDescription = block.caption,
++                                        modifier = Modifier.fillMaxWidth().height(280.dp),
++                                    )
++                                } else if (block.caption.isNotBlank()) {
++                                    Text(block.caption, style = MaterialTheme.typography.bodySmall)
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            state.content is LocalReaderContent.Manga -> {
++                val content = state.content as LocalReaderContent.Manga
++                LazyColumn(
++                    state = listState,
++                    modifier = Modifier.fillMaxSize().padding(padding),
++                    contentPadding = PaddingValues(8.dp),
++                    verticalArrangement = Arrangement.spacedBy(4.dp),
++                ) {
++                    itemsIndexed(content.value.pages) { index, page ->
++                        val file = content.pageFiles.getOrNull(index)
++                        if (file != null && file.isFile) {
++                            SubcomposeAsyncImage(
++                                model = file,
++                                contentDescription = "第 ${index + 1} 页",
++                                modifier = Modifier.fillMaxWidth(),
++                            )
++                        } else {
++                            Text("第 ${index + 1} 页图片缺失", color = MaterialTheme.colorScheme.error)
++                        }
++                    }
++                }
++            }
++            else -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
++                Text("没有可显示的章节内容")
++            }
++        }
++    }
++
++    if (showContents) {
++        ModalBottomSheet(onDismissRequest = { showContents = false }) {
++            Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
++                Text("章节目录", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
++                state.chapters.forEachIndexed { index, chapter ->
++                    TextButton(
++                        onClick = { showContents = false; viewModel.selectChapter(index) },
++                        modifier = Modifier.fillMaxWidth(),
++                    ) {
++                        Text(
++                            text = "${index + 1}. ${chapter.title}",
++                            modifier = Modifier.fillMaxWidth(),
++                            color = if (index == state.selectedIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
++                        )
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/feature/local/LocalBookReaderViewModel.kt b/app/src/main/java/com/purecopy/reader/feature/local/LocalBookReaderViewModel.kt
+new file mode 100644
+index 0000000..004ddd0
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/feature/local/LocalBookReaderViewModel.kt
+@@ -0,0 +1,171 @@
++package com.purecopy.reader.feature.local
++
++import androidx.lifecycle.ViewModel
++import androidx.lifecycle.viewModelScope
++import com.purecopy.reader.core.database.LocalBookEntity
++import com.purecopy.reader.core.database.LocalChapterEntity
++import com.purecopy.reader.core.database.LocalReadingProgressEntity
++import com.purecopy.reader.core.database.PureCopyDatabase
++import com.purecopy.reader.data.repository.local.parser.LocalBookContentStore
++import com.purecopy.reader.domain.model.MangaChapterContent
++import com.purecopy.reader.domain.model.NovelChapterContent
++import dagger.hilt.android.lifecycle.HiltViewModel
++import java.io.File
++import javax.inject.Inject
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.decodeFromString
++
++sealed interface LocalReaderContent {
++    data class Novel(val value: NovelChapterContent, val illustrationFiles: Map<Int, File>) : LocalReaderContent
++    data class Manga(val value: MangaChapterContent, val pageFiles: List<File?>) : LocalReaderContent
++}
++
++data class LocalReaderState(
++    val loading: Boolean = true,
++    val book: LocalBookEntity? = null,
++    val chapters: List<LocalChapterEntity> = emptyList(),
++    val selectedIndex: Int = 0,
++    val content: LocalReaderContent? = null,
++    val error: String? = null,
++    val resumeIndex: Int = 0,
++    val resumeOffset: Int = 0,
++)
++
++@HiltViewModel
++class LocalBookReaderViewModel @Inject constructor(
++    private val database: PureCopyDatabase,
++    private val contentStore: LocalBookContentStore,
++) : ViewModel() {
++    private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
++    private val _state = MutableStateFlow(LocalReaderState())
++    val state: StateFlow<LocalReaderState> = _state.asStateFlow()
++
++    fun open(bookId: String) {
++        viewModelScope.launch {
++            _state.value = LocalReaderState(loading = true)
++            runCatching {
++                val book = database.localBookDao().getById(bookId) ?: error("本地书籍不存在")
++                check(book.parseStatus == "READY") { "这本书尚未解析完成" }
++                val chapters = database.localChapterDao().getForBook(bookId)
++                check(chapters.isNotEmpty()) { "没有可阅读的章节" }
++                database.localBookDao().markOpened(bookId, System.currentTimeMillis())
++                val progress = database.localReadingProgressDao().getForBook(bookId)
++                val index = chapters.indexOfFirst { it.chapterId == progress?.chapterId }.takeIf { it >= 0 } ?: 0
++                Triple(book, chapters, index to progress)
++            }.onSuccess { (book, chapters, resume) ->
++                val (index, progress) = resume
++                _state.value = LocalReaderState(
++                    loading = false,
++                    book = book,
++                    chapters = chapters,
++                    selectedIndex = index,
++                    resumeIndex = if (progress?.positionKind == "PAGE_INDEX") progress.pageIndex else progress?.anchorBlockIndex ?: 0,
++                    resumeOffset = progress?.scrollOffsetPx ?: 0,
++                )
++                if (progress == null) {
++                    database.localReadingProgressDao().upsert(
++                        LocalReadingProgressEntity(
++                            bookId = book.bookId,
++                            chapterId = chapters[index].chapterId,
++                            positionKind = localReaderProgressPositionKind(book.format),
++                            charOffset = 0,
++                            pageIndex = 0,
++                            anchorBlockIndex = 0,
++                            scrollOffsetPx = 0,
++                            updatedAt = System.currentTimeMillis(),
++                        ),
++                    )
++                }
++                loadChapter(index)
++            }.onFailure { _state.value = LocalReaderState(loading = false, error = it.localizedMessage ?: "无法打开本地书籍") }
++        }
++    }
++
++    fun savePosition(index: Int, scrollOffsetPx: Int) {
++        val current = _state.value
++        val book = current.book ?: return
++        val chapter = current.chapters.getOrNull(current.selectedIndex) ?: return
++        val positionKind = localReaderProgressPositionKind(book.format)
++        val isManga = positionKind == "PAGE_INDEX"
++        viewModelScope.launch {
++            database.localReadingProgressDao().upsert(
++                LocalReadingProgressEntity(
++                    bookId = book.bookId,
++                    chapterId = chapter.chapterId,
++                    positionKind = positionKind,
++                    charOffset = 0,
++                    pageIndex = if (isManga) index else 0,
++                    anchorBlockIndex = if (isManga) 0 else index,
++                    scrollOffsetPx = scrollOffsetPx,
++                    updatedAt = System.currentTimeMillis(),
++                ),
++            )
++        }
++    }
++
++    fun selectChapter(index: Int) {
++        if (index !in _state.value.chapters.indices) return
++        viewModelScope.launch {
++            _state.value = _state.value.copy(resumeIndex = 0, resumeOffset = 0)
++            loadChapter(index)
++        }
++    }
++
++    private suspend fun loadChapter(index: Int) {
++        val current = _state.value
++        val chapter = current.chapters.getOrNull(index) ?: return
++        _state.value = current.copy(loading = true, selectedIndex = index, content = null, error = null)
++        runCatching {
++            withContext(Dispatchers.IO) {
++                val file = contentStore.resolve(chapter.contentRelativePath)
++                check(file.isFile) { "章节文件缺失，请重新导入" }
++                val payload = file.readText(Charsets.UTF_8)
++                val format = current.book?.format
++                if (format == "CBZ" || format == "PDF") {
++                    val manga = json.decodeFromString<MangaChapterContent>(payload)
++                    // Preserve one slot per source page. Filtering missing assets would shift every
++                    // following image onto the wrong page number in the reader UI.
++                    val pages = resolveLocalAssetFiles(manga.pages.map { it.localPath }) {
++                        contentStore.resolve(it)
++                    }
++                    LocalReaderContent.Manga(manga, pages)
++                } else {
++                    val novel = json.decodeFromString<NovelChapterContent>(payload)
++                    val illustrations = novel.blocks.mapIndexedNotNull { blockIndex, block ->
++                        val path = (block as? com.purecopy.reader.domain.model.NovelBlock.Illustration)?.localPath
++                        path?.let { runCatching { blockIndex to contentStore.resolve(it) }.getOrNull() }
++                    }.toMap()
++                    LocalReaderContent.Novel(novel, illustrations)
++                }
++            }
++        }.onSuccess { content ->
++            _state.value = _state.value.copy(loading = false, content = content)
++        }.onFailure { _state.value = _state.value.copy(loading = false, error = it.localizedMessage ?: "章节读取失败") }
++    }
++}
++
++
++/** Keeps source-page indices stable even when an individual image is unavailable. */
++internal fun resolveLocalAssetFiles(
++    localPaths: List<String?>,
++    resolve: (String) -> File?,
++): List<File?> = localPaths.map { path ->
++    path?.let { value ->
++        runCatching { resolve(value) }
++            .getOrNull()
++            ?.takeIf(File::isFile)
++    }
++}
++
++internal fun isFixedPageLocalBookFormat(format: String): Boolean =
++    format == "CBZ" || format == "PDF"
++
++/** The current novel UI persists block anchors; CHAR_OFFSET is reserved for character-accurate UI. */
++internal fun localReaderProgressPositionKind(format: String): String =
++    if (isFixedPageLocalBookFormat(format)) "PAGE_INDEX" else "ANCHOR_BLOCK"
+diff --git a/app/src/main/java/com/purecopy/reader/feature/local/LocalLibraryScreen.kt b/app/src/main/java/com/purecopy/reader/feature/local/LocalLibraryScreen.kt
+new file mode 100644
+index 0000000..f27030f
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/feature/local/LocalLibraryScreen.kt
+@@ -0,0 +1,260 @@
++package com.purecopy.reader.feature.local
++
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.Button
++import androidx.compose.material3.Card
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.HorizontalDivider
++import androidx.compose.material3.LinearProgressIndicator
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Scaffold
++import androidx.compose.material3.SnackbarHost
++import androidx.compose.material3.SnackbarHostState
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.material3.TopAppBar
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.hilt.navigation.compose.hiltViewModel
++import com.purecopy.reader.core.database.LocalBookEntity
++import com.purecopy.reader.core.database.LocalImportJobEntity
++
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++fun LocalLibraryScreen(
++    onBack: () -> Unit,
++    onOpenBook: (String) -> Unit,
++    viewModel: LocalLibraryViewModel = hiltViewModel(),
++) {
++    val books by viewModel.books.collectAsState()
++    val jobs by viewModel.jobs.collectAsState()
++    val message by viewModel.message.collectAsState()
++    val snackbar = remember { SnackbarHostState() }
++    var editing by remember { mutableStateOf<LocalBookEntity?>(null) }
++    var deleting by remember { mutableStateOf<LocalBookEntity?>(null) }
++    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
++        if (uri != null) viewModel.import(uri)
++    }
++
++    LaunchedEffect(message) {
++        message?.let {
++            snackbar.showSnackbar(it)
++            viewModel.consumeMessage()
++        }
++    }
++
++    Scaffold(
++        snackbarHost = { SnackbarHost(snackbar) },
++        topBar = {
++            TopAppBar(
++                title = { Text("本地书库") },
++                navigationIcon = { TextButton(onClick = onBack) { Text("返回") } },
++                actions = {
++                    TextButton(onClick = { picker.launch(arrayOf("*/*")) }) { Text("导入文件") }
++                },
++            )
++        },
++    ) { padding ->
++        LazyColumn(
++            modifier = Modifier.fillMaxSize().padding(padding),
++            contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
++            verticalArrangement = Arrangement.spacedBy(12.dp),
++        ) {
++            item {
++                Text(
++                    "支持 TXT、Markdown、EPUB、DOCX、CBZ、PDF，以及无 DRM 的 MOBI7/PalmDOC 子集。暂不支持 KF8、HUFF/CDIC 和受 DRM 保护的 MOBI。文件会复制到应用私有存储，不会修改原文件。",
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                )
++            }
++            val visibleJobs = jobs.distinctBy { it.bookId }.filter { it.status != "COMPLETED" }
++            if (visibleJobs.isNotEmpty()) {
++                item { Text("导入任务", style = MaterialTheme.typography.titleMedium) }
++                items(visibleJobs, key = { "job_${it.jobId}" }) { job -> ImportJobCard(job) }
++            }
++            item {
++                Row(verticalAlignment = Alignment.CenterVertically) {
++                    Text("我的书籍", style = MaterialTheme.typography.titleMedium)
++                    Spacer(Modifier.weight(1f))
++                    Text("${books.size} 本", style = MaterialTheme.typography.bodySmall)
++                }
++            }
++            if (books.isEmpty()) {
++                item {
++                    Card(Modifier.fillMaxWidth()) {
++                        Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
++                            Text("书库还是空的", style = MaterialTheme.typography.titleMedium)
++                            Text("导入一本 TXT、EPUB 或漫画压缩包开始阅读。", modifier = Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium)
++                            Button(onClick = { picker.launch(arrayOf("*/*")) }, modifier = Modifier.padding(top = 16.dp)) {
++                                Text("选择文件")
++                            }
++                        }
++                    }
++                }
++            } else {
++                items(books, key = { it.bookId }) { book ->
++                    LocalBookCard(
++                        book = book,
++                        onOpen = { onOpenBook(book.bookId) },
++                        onEdit = { editing = book },
++                        onDelete = { deleting = book },
++                        onRetry = { viewModel.retryParsing(book.bookId) },
++                    )
++                }
++            }
++        }
++    }
++
++    editing?.let { book ->
++        EditBookDialog(
++            book = book,
++            onDismiss = { editing = null },
++            onSave = { title, author ->
++                viewModel.updateMetadata(book.bookId, title, author)
++                editing = null
++            },
++        )
++    }
++    deleting?.let { book ->
++        AlertDialog(
++            onDismissRequest = { deleting = null },
++            title = { Text("删除本地书籍？") },
++            text = { Text("将删除“${book.title}”及其应用内副本、章节和阅读进度。原始文件不会受到影响。") },
++            confirmButton = {
++                TextButton(onClick = { viewModel.delete(book.bookId); deleting = null }) { Text("删除") }
++            },
++            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
++        )
++    }
++}
++
++@Composable
++private fun ImportJobCard(job: LocalImportJobEntity) {
++    val statusText = when (job.status) {
++        "QUEUED" -> "等待导入"
++        "COPYING" -> "正在复制文件"
++        "PARSING" -> "正在解析章节"
++        "FAILED" -> "导入失败"
++        "CANCELLED" -> "已取消"
++        else -> job.stage
++    }
++    val fraction = if (job.totalBytes > 0L) (job.bytesCopied.toFloat() / job.totalBytes).coerceIn(0f, 1f) else 0f
++    Card(Modifier.fillMaxWidth()) {
++        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
++            Text(job.sourceDisplayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
++            Text(statusText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
++            if (job.status == "COPYING" && job.totalBytes > 0L) {
++                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
++                Text("${formatBytes(job.bytesCopied)} / ${formatBytes(job.totalBytes)}", style = MaterialTheme.typography.labelSmall)
++            } else if (job.status == "QUEUED" || job.status == "PARSING") {
++                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
++            }
++            if (job.status == "FAILED" && job.errorMessage.isNotBlank()) {
++                Text(job.errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
++            }
++        }
++    }
++}
++
++@Composable
++private fun LocalBookCard(
++    book: LocalBookEntity,
++    onOpen: () -> Unit,
++    onEdit: () -> Unit,
++    onDelete: () -> Unit,
++    onRetry: () -> Unit,
++) {
++    val ready = book.parseStatus == "READY"
++    Card(onClick = { if (ready) onOpen() }, modifier = Modifier.fillMaxWidth(), enabled = ready) {
++        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
++            Row(verticalAlignment = Alignment.CenterVertically) {
++                Text(book.title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
++                Text(book.format, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
++            }
++            Text(
++                listOf(book.author.takeIf { it.isNotBlank() }, statusLabel(book.parseStatus), formatBytes(book.fileSizeBytes).takeIf { book.fileSizeBytes > 0L })
++                    .filterNotNull().joinToString(" · "),
++                style = MaterialTheme.typography.bodySmall,
++                color = MaterialTheme.colorScheme.onSurfaceVariant,
++            )
++            if (book.parseStatus == "PARSING" || book.parseStatus == "COPYING") {
++                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
++            }
++            if (book.parseStatus == "FAILED") {
++                Text("解析失败。请检查文件是否损坏，或删除后重新导入。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
++            }
++            HorizontalDivider()
++            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
++                TextButton(onClick = onEdit) { Text("编辑信息") }
++                Spacer(Modifier.width(4.dp))
++                TextButton(onClick = onDelete) { Text("删除") }
++                if (book.parseStatus == "FAILED" && book.fileSizeBytes > 0L) {
++                    TextButton(onClick = onRetry) { Text("重新解析") }
++                }
++                if (ready) {
++                    Spacer(Modifier.width(4.dp))
++                    Button(onClick = onOpen) { Text("阅读") }
++                }
++            }
++        }
++    }
++}
++
++@Composable
++private fun EditBookDialog(
++    book: LocalBookEntity,
++    onDismiss: () -> Unit,
++    onSave: (String, String) -> Unit,
++) {
++    var title by remember(book.bookId) { mutableStateOf(book.title) }
++    var author by remember(book.bookId) { mutableStateOf(book.author) }
++    AlertDialog(
++        onDismissRequest = onDismiss,
++        title = { Text("编辑书籍信息") },
++        text = {
++            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
++                OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("书名") }, singleLine = true)
++                OutlinedTextField(value = author, onValueChange = { author = it }, label = { Text("作者") }, singleLine = true)
++            }
++        },
++        confirmButton = { TextButton(onClick = { onSave(title, author) }, enabled = title.isNotBlank()) { Text("保存") } },
++        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
++    )
++}
++
++private fun statusLabel(status: String): String = when (status) {
++    "READY" -> "可阅读"
++    "PENDING" -> "等待解析"
++    "COPYING" -> "正在复制"
++    "PARSING" -> "正在解析"
++    "FAILED" -> "解析失败"
++    else -> status
++}
++
++private fun formatBytes(bytes: Long): String = when {
++    bytes < 1024L -> "$bytes B"
++    bytes < 1024L * 1024L -> "%.1f KB".format(bytes / 1024.0)
++    else -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
++}
+diff --git a/app/src/main/java/com/purecopy/reader/feature/local/LocalLibraryViewModel.kt b/app/src/main/java/com/purecopy/reader/feature/local/LocalLibraryViewModel.kt
+new file mode 100644
+index 0000000..2e926a0
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/feature/local/LocalLibraryViewModel.kt
+@@ -0,0 +1,70 @@
++package com.purecopy.reader.feature.local
++
++import android.net.Uri
++import androidx.lifecycle.ViewModel
++import androidx.lifecycle.viewModelScope
++import com.purecopy.reader.core.database.LocalBookEntity
++import com.purecopy.reader.core.database.LocalImportJobEntity
++import com.purecopy.reader.core.database.PureCopyDatabase
++import com.purecopy.reader.data.repository.local.LocalBookImportManager
++import com.purecopy.reader.data.repository.local.LocalBookLibraryManager
++import com.purecopy.reader.data.repository.local.LocalBookImportRequest
++import dagger.hilt.android.lifecycle.HiltViewModel
++import javax.inject.Inject
++import kotlinx.coroutines.flow.SharingStarted
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.stateIn
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.asStateFlow
++
++@HiltViewModel
++class LocalLibraryViewModel @Inject constructor(
++    database: PureCopyDatabase,
++    private val importManager: LocalBookImportManager,
++    private val libraryManager: LocalBookLibraryManager,
++) : ViewModel() {
++    val books: StateFlow<List<LocalBookEntity>> = database.localBookDao().observeAll()
++        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
++    val jobs: StateFlow<List<LocalImportJobEntity>> = database.localImportJobDao().observeAll()
++        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
++
++    private val _message = MutableStateFlow<String?>(null)
++    val message = _message.asStateFlow()
++
++    fun import(uri: Uri) {
++        viewModelScope.launch {
++            runCatching { importManager.enqueue(uri) }
++                .onSuccess { request: LocalBookImportRequest ->
++                    _message.value = "已加入导入队列：${request.displayName}"
++                }
++                .onFailure { error -> _message.value = error.localizedMessage ?: "无法导入所选文件" }
++        }
++    }
++
++    fun updateMetadata(bookId: String, title: String, author: String) {
++        viewModelScope.launch {
++            runCatching { libraryManager.updateMetadata(bookId, title, author) }
++                .onSuccess { _message.value = "书籍信息已保存" }
++                .onFailure { _message.value = it.localizedMessage ?: "保存书籍信息失败" }
++        }
++    }
++
++    fun retryParsing(bookId: String) {
++        viewModelScope.launch {
++            runCatching { libraryManager.retryParsing(bookId) }
++                .onSuccess { _message.value = "已重新加入解析队列" }
++                .onFailure { _message.value = it.localizedMessage ?: "无法重新解析，请重新导入文件" }
++        }
++    }
++
++    fun delete(bookId: String) {
++        viewModelScope.launch {
++            runCatching { libraryManager.deleteBook(bookId) }
++                .onSuccess { _message.value = "已删除本地书籍" }
++                .onFailure { _message.value = it.localizedMessage ?: "删除失败" }
++        }
++    }
++
++    fun consumeMessage() { _message.value = null }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/feature/main/PureCopyRoot.kt b/app/src/main/java/com/purecopy/reader/feature/main/PureCopyRoot.kt
+index cef3218..44831da 100644
+--- a/app/src/main/java/com/purecopy/reader/feature/main/PureCopyRoot.kt
++++ b/app/src/main/java/com/purecopy/reader/feature/main/PureCopyRoot.kt
+@@ -32,6 +32,8 @@ import com.purecopy.reader.feature.detail.DetailScreen
+ import com.purecopy.reader.feature.download.DownloadScreen
+ import com.purecopy.reader.feature.home.HomeScreen
+ import com.purecopy.reader.feature.home.HomeSectionMoreScreen
++import com.purecopy.reader.feature.local.LocalLibraryScreen
++import com.purecopy.reader.feature.local.LocalBookReaderScreen
+ import com.purecopy.reader.feature.profile.BackupWebDavScreen
+ import com.purecopy.reader.feature.profile.NetworkToolboxScreen
+ import com.purecopy.reader.feature.profile.ProfileScreen
+@@ -66,6 +68,8 @@ import kotlinx.serialization.Serializable
+ @Serializable data object DownloadsRoute
+ @Serializable data object NetworkToolboxRoute
+ @Serializable data object BackupWebDavRoute
++@Serializable data object LocalLibraryRoute
++@Serializable data class LocalBookReaderRoute(val bookId: String)
+ 
+ private data class BottomTab(
+     val route: Any,
+@@ -159,7 +163,10 @@ fun PureCopyRoot() {
+                     RankScreen(onOpenDetail = ::openDetail)
+                 }
+                 composable<BookshelfRoute> {
+-                    BookshelfScreen(onOpenDetail = ::openDetail)
++                    BookshelfScreen(
++                        onOpenDetail = ::openDetail,
++                        onOpenLocalLibrary = { navController.navigate(LocalLibraryRoute) },
++                    )
+                 }
+                 composable<ProfileRoute> {
+                     ProfileScreen(
+@@ -214,6 +221,19 @@ fun PureCopyRoot() {
+                         onOpenReader = ::openReader,
+                     )
+                 }
++                composable<LocalLibraryRoute> {
++                    LocalLibraryScreen(
++                        onBack = { navController.popBackStack() },
++                        onOpenBook = { bookId -> navController.navigate(LocalBookReaderRoute(bookId)) },
++                    )
++                }
++                composable<LocalBookReaderRoute> { entry ->
++                    val args = entry.toRoute<LocalBookReaderRoute>()
++                    LocalBookReaderScreen(
++                        bookId = args.bookId,
++                        onBack = { navController.popBackStack() },
++                    )
++                }
+                 composable<NetworkToolboxRoute> {
+                     NetworkToolboxScreen(onBack = { navController.popBackStack() })
+                 }
+diff --git a/app/src/test/java/com/purecopy/reader/LocalBookMetadataMergeTest.kt b/app/src/test/java/com/purecopy/reader/LocalBookMetadataMergeTest.kt
+new file mode 100644
+index 0000000..95a34c3
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/LocalBookMetadataMergeTest.kt
+@@ -0,0 +1,49 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.data.repository.local.parser.mergeLocalBookParsedMetadata
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class LocalBookMetadataMergeTest {
++    @Test
++    fun parserMetadataReplacesOnlyFilenameDerivedDefaults() {
++        assertEquals(
++            "EPUB Title" to "EPUB Author",
++            mergeLocalBookParsedMetadata(
++                currentTitle = "my-book",
++                currentAuthor = "",
++                originalFileName = "my-book.epub",
++                parsedTitle = "EPUB Title",
++                parsedAuthor = "EPUB Author",
++            ),
++        )
++    }
++
++    @Test
++    fun userMetadataEditsWinOverParserResult() {
++        assertEquals(
++            "My Custom Title" to "My Custom Author",
++            mergeLocalBookParsedMetadata(
++                currentTitle = "My Custom Title",
++                currentAuthor = "My Custom Author",
++                originalFileName = "my-book.epub",
++                parsedTitle = "EPUB Title",
++                parsedAuthor = "EPUB Author",
++            ),
++        )
++    }
++
++    @Test
++    fun blankParserMetadataKeepsCurrentDefaults() {
++        assertEquals(
++            "my-book" to "",
++            mergeLocalBookParsedMetadata(
++                currentTitle = "my-book",
++                currentAuthor = "",
++                originalFileName = "my-book.epub",
++                parsedTitle = " ",
++                parsedAuthor = " ",
++            ),
++        )
++    }
++}
+diff --git a/app/src/test/java/com/purecopy/reader/LocalReaderAssetMappingTest.kt b/app/src/test/java/com/purecopy/reader/LocalReaderAssetMappingTest.kt
+new file mode 100644
+index 0000000..311bef1
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/LocalReaderAssetMappingTest.kt
+@@ -0,0 +1,50 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.feature.local.isFixedPageLocalBookFormat
++import com.purecopy.reader.feature.local.localReaderProgressPositionKind
++import com.purecopy.reader.feature.local.resolveLocalAssetFiles
++import java.io.File
++import java.nio.file.Files
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class LocalReaderAssetMappingTest {
++    @Test
++    fun missingOrInvalidPageAssetsDoNotShiftFollowingPages() {
++        val root = Files.createTempDirectory("local-reader-assets-").toFile()
++        try {
++            val existing = File(root, "page-2.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
++            val resolved = resolveLocalAssetFiles(
++                listOf("missing", "available", null, "invalid"),
++            ) { path ->
++                when (path) {
++                    "available" -> existing
++                    "invalid" -> throw IllegalArgumentException("Invalid local path")
++                    else -> File(root, "does-not-exist.png")
++                }
++            }
++
++            assertEquals(4, resolved.size)
++            assertEquals(null, resolved[0])
++            assertEquals(existing, resolved[1])
++            assertEquals(null, resolved[2])
++            assertEquals(null, resolved[3])
++        } finally {
++            root.deleteRecursively()
++        }
++    }
++
++    @Test
++    fun onlyCbzAndPdfUseFixedPageProgress() {
++        assertTrue(isFixedPageLocalBookFormat("CBZ"))
++        assertTrue(isFixedPageLocalBookFormat("PDF"))
++        assertFalse(isFixedPageLocalBookFormat("EPUB"))
++        assertFalse(isFixedPageLocalBookFormat("TXT"))
++        assertEquals("PAGE_INDEX", localReaderProgressPositionKind("CBZ"))
++        assertEquals("PAGE_INDEX", localReaderProgressPositionKind("PDF"))
++        assertEquals("ANCHOR_BLOCK", localReaderProgressPositionKind("EPUB"))
++        assertEquals("ANCHOR_BLOCK", localReaderProgressPositionKind("TXT"))
++    }
++}

@@ -1,0 +1,572 @@
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileName.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileName.kt
+new file mode 100644
+index 0000000..3c0ea0c
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileName.kt
+@@ -0,0 +1,28 @@
++package com.purecopy.reader.data.repository.local
++
++/** Sanitizes provider metadata for display only; storage paths never use this value. */
++object LocalBookFileName {
++    private const val MAX_DISPLAY_NAME_LENGTH = 240
++
++    fun safeDisplayName(rawName: String?): String {
++        val cleaned = rawName.orEmpty()
++            .replace('\\', '/')
++            .substringAfterLast('/')
++            .filterNot { it.isISOControl() }
++            .trim()
++            .take(MAX_DISPLAY_NAME_LENGTH)
++
++        return cleaned.ifBlank { "Imported book" }
++    }
++
++    fun suggestedTitle(displayName: String): String {
++        val safeName = safeDisplayName(displayName)
++        val lastDot = safeName.lastIndexOf('.')
++        val withoutExtension = when {
++            lastDot > 0 -> safeName.substring(0, lastDot)
++            lastDot == 0 -> ""
++            else -> safeName
++        }
++        return withoutExtension.trim().ifBlank { "Imported book" }
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileStore.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileStore.kt
+new file mode 100644
+index 0000000..624b49d
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileStore.kt
+@@ -0,0 +1,186 @@
++package com.purecopy.reader.data.repository.local
++
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.withContext
++import java.io.File
++import java.io.FileOutputStream
++import java.io.IOException
++import java.io.InputStream
++import java.nio.file.AtomicMoveNotSupportedException
++import java.nio.file.Files
++import java.nio.file.StandardCopyOption
++import java.security.MessageDigest
++
++/** Result of copying one original document into the app-private local-library directory. */
++data class StoredLocalFile(
++    val bookId: String,
++    val originalFileName: String,
++    val format: LocalBookFormat,
++    val relativePath: String,
++    val sizeBytes: Long,
++    val sha256: String,
++)
++
++open class LocalBookStorageException(message: String, cause: Throwable? = null) : IOException(message, cause)
++
++class InsufficientLocalStorageException : LocalBookStorageException("Not enough free storage to import this file")
++
++class EmptyLocalBookException : LocalBookStorageException("The selected file is empty")
++
++class LocalBookSizeMismatchException : LocalBookStorageException("The selected file changed while it was being copied")
++
++class LocalBookFileAlreadyExistsException : LocalBookStorageException("The destination file already exists")
++
++/**
++ * Copies user-selected source streams into filesDir/library without retaining external URIs.
++ * This method takes ownership of [source] and always closes it.
++ * Callers should pass a UUID as bookId and persist the returned relative path in Room.
++ */
++class LocalBookFileStore(
++    private val libraryRoot: File,
++    private val bufferSizeBytes: Int = DEFAULT_BUFFER_SIZE_BYTES,
++) {
++    init {
++        require(bufferSizeBytes in MIN_BUFFER_SIZE_BYTES..MAX_BUFFER_SIZE_BYTES) {
++            "bufferSizeBytes must be between $MIN_BUFFER_SIZE_BYTES and $MAX_BUFFER_SIZE_BYTES"
++        }
++    }
++
++    suspend fun storeOriginal(
++        bookId: String,
++        originalFileName: String,
++        format: LocalBookFormat,
++        source: InputStream,
++        expectedSizeBytes: Long? = null,
++        onProgress: suspend (bytesCopied: Long, totalBytes: Long) -> Unit = { _, _ -> },
++    ): StoredLocalFile = withContext(Dispatchers.IO) {
++        source.use { input ->
++            require(BOOK_ID_REGEX.matches(bookId)) { "bookId must be an app-generated safe identifier" }
++
++            val safeDisplayName = LocalBookFileName.safeDisplayName(originalFileName)
++            val totalBytes = expectedSizeBytes?.takeIf { it > 0L } ?: 0L
++            val root = libraryRoot.canonicalFile
++            ensureDirectory(root)
++
++            val bookDirectory = File(root, bookId).canonicalFile
++            ensureInside(root, bookDirectory)
++            ensureDirectory(bookDirectory)
++
++            val originalDirectory = File(bookDirectory, ORIGINAL_DIRECTORY).canonicalFile
++            ensureInside(bookDirectory, originalDirectory)
++            ensureDirectory(originalDirectory)
++
++            val finalFile = File(originalDirectory, "source.${format.canonicalExtension}")
++            val temporaryFile = File(originalDirectory, "source.${format.canonicalExtension}.part")
++            if (finalFile.exists()) throw LocalBookFileAlreadyExistsException()
++
++            if (totalBytes > 0L && root.usableSpace < totalBytes) {
++                throw InsufficientLocalStorageException()
++            }
++
++            temporaryFile.delete()
++            val digest = MessageDigest.getInstance(SHA_256_ALGORITHM)
++            var bytesCopied = 0L
++            var lastReportedBytes = 0L
++
++            try {
++                FileOutputStream(temporaryFile, false).use { output ->
++                    val buffer = ByteArray(bufferSizeBytes)
++                    while (true) {
++                        currentCoroutineContext().ensureActive()
++                        val count = input.read(buffer)
++                        if (count < 0) break
++                        if (count == 0) continue
++
++                        if (root.usableSpace < count.toLong()) {
++                            throw InsufficientLocalStorageException()
++                        }
++
++                        output.write(buffer, 0, count)
++                        digest.update(buffer, 0, count)
++                        bytesCopied += count.toLong()
++
++                        if (bytesCopied - lastReportedBytes >= PROGRESS_INTERVAL_BYTES) {
++                            onProgress(bytesCopied, totalBytes)
++                            lastReportedBytes = bytesCopied
++                        }
++                    }
++                    output.fd.sync()
++                }
++
++                if (bytesCopied == 0L) throw EmptyLocalBookException()
++                if (totalBytes > 0L && bytesCopied != totalBytes) {
++                    throw LocalBookSizeMismatchException()
++                }
++
++                if (bytesCopied != lastReportedBytes) onProgress(bytesCopied, totalBytes)
++                publishAtomically(temporaryFile, finalFile)
++
++                val relativePath = "$LIBRARY_DIRECTORY/$bookId/$ORIGINAL_DIRECTORY/${finalFile.name}"
++                StoredLocalFile(
++                    bookId = bookId,
++                    originalFileName = safeDisplayName,
++                    format = format,
++                    relativePath = relativePath,
++                    sizeBytes = bytesCopied,
++                    sha256 = digest.digest().toHexString(),
++                )
++            } catch (error: Throwable) {
++                temporaryFile.delete()
++                if (!finalFile.exists()) {
++                    originalDirectory.delete()
++                    bookDirectory.delete()
++                }
++                throw error
++            }
++        }
++    }
++
++    private fun publishAtomically(temporaryFile: File, finalFile: File) {
++        if (finalFile.exists()) throw LocalBookFileAlreadyExistsException()
++        try {
++            Files.move(
++                temporaryFile.toPath(),
++                finalFile.toPath(),
++                StandardCopyOption.ATOMIC_MOVE,
++            )
++        } catch (_: AtomicMoveNotSupportedException) {
++            if (finalFile.exists() || !temporaryFile.renameTo(finalFile)) {
++                throw LocalBookStorageException("Unable to publish the imported file")
++            }
++        }
++    }
++
++    private fun ensureDirectory(directory: File) {
++        if (directory.exists()) {
++            if (!directory.isDirectory) throw LocalBookStorageException("A storage path is not a directory")
++        } else if (!directory.mkdirs()) {
++            throw LocalBookStorageException("Unable to create the local-library storage directory")
++        }
++    }
++
++    private fun ensureInside(parent: File, child: File) {
++        val parentPath = parent.canonicalFile.toPath()
++        val childPath = child.canonicalFile.toPath()
++        if (!childPath.startsWith(parentPath) || childPath == parentPath) {
++            throw LocalBookStorageException("Refusing to write outside the local-library directory")
++        }
++    }
++
++    private fun ByteArray.toHexString(): String = joinToString(separator = "") { byte ->
++        "%02x".format(byte.toInt() and 0xff)
++    }
++
++    companion object {
++        private const val LIBRARY_DIRECTORY = "library"
++        private const val ORIGINAL_DIRECTORY = "original"
++        private const val SHA_256_ALGORITHM = "SHA-256"
++        private const val PROGRESS_INTERVAL_BYTES = 256L * 1024L
++        private const val DEFAULT_BUFFER_SIZE_BYTES = 64 * 1024
++        private const val MIN_BUFFER_SIZE_BYTES = 4 * 1024
++        private const val MAX_BUFFER_SIZE_BYTES = 1024 * 1024
++        private val BOOK_ID_REGEX = Regex("[A-Za-z0-9_-]{1,80}")
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFormat.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFormat.kt
+new file mode 100644
+index 0000000..4de3f0d
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFormat.kt
+@@ -0,0 +1,79 @@
++package com.purecopy.reader.data.repository.local
++
++/** Formats accepted by the local-library import pipeline. Parsing support is versioned separately. */
++enum class LocalBookFormat(
++    val canonicalExtension: String,
++    private val acceptedExtensions: Set<String>,
++    private val acceptedMimeTypes: Set<String>,
++) {
++    TXT(
++        canonicalExtension = "txt",
++        acceptedExtensions = setOf("txt"),
++        acceptedMimeTypes = setOf("text/plain"),
++    ),
++    MARKDOWN(
++        canonicalExtension = "md",
++        acceptedExtensions = setOf("md", "markdown"),
++        acceptedMimeTypes = setOf("text/markdown", "text/x-markdown"),
++    ),
++    EPUB(
++        canonicalExtension = "epub",
++        acceptedExtensions = setOf("epub"),
++        acceptedMimeTypes = setOf("application/epub+zip"),
++    ),
++    DOCX(
++        canonicalExtension = "docx",
++        acceptedExtensions = setOf("docx"),
++        acceptedMimeTypes = setOf(
++            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
++        ),
++    ),
++    CBZ(
++        canonicalExtension = "cbz",
++        acceptedExtensions = setOf("cbz"),
++        acceptedMimeTypes = setOf("application/vnd.comicbook+zip"),
++    ),
++    PDF(
++        canonicalExtension = "pdf",
++        acceptedExtensions = setOf("pdf"),
++        acceptedMimeTypes = setOf("application/pdf"),
++    ),
++    MOBI(
++        canonicalExtension = "mobi",
++        acceptedExtensions = setOf("mobi", "prc", "azw", "azw3"),
++        acceptedMimeTypes = setOf(
++            "application/x-mobipocket-ebook",
++            "application/vnd.amazon.ebook",
++        ),
++    );
++
++    companion object {
++        /**
++         * Detects a supported format from a provider-supplied display name and MIME type.
++         * A recognized extension takes precedence because document providers often return
++         * the generic application/octet-stream MIME type. MIME is used only as a fallback.
++         */
++        fun detect(displayName: String, mimeType: String? = null): LocalBookFormat? {
++            val extension = displayName
++                .substringAfterLast('.', missingDelimiterValue = "")
++                .trim()
++                .lowercase()
++
++            entries.firstOrNull { extension in it.acceptedExtensions }?.let { return it }
++
++            val normalizedMime = mimeType
++                ?.substringBefore(';')
++                ?.trim()
++                ?.lowercase()
++                ?.takeIf { it.isNotEmpty() }
++                ?: return null
++
++            return entries.firstOrNull { normalizedMime in it.acceptedMimeTypes }
++        }
++
++        fun fromCanonicalExtension(extension: String): LocalBookFormat? {
++            val normalized = extension.trim().removePrefix(".").lowercase()
++            return entries.firstOrNull { normalized == it.canonicalExtension || normalized in it.acceptedExtensions }
++        }
++    }
++}
+diff --git a/app/src/test/java/com/purecopy/reader/LocalBookFileStoreTest.kt b/app/src/test/java/com/purecopy/reader/LocalBookFileStoreTest.kt
+new file mode 100644
+index 0000000..f28d394
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/LocalBookFileStoreTest.kt
+@@ -0,0 +1,190 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.data.repository.local.EmptyLocalBookException
++import com.purecopy.reader.data.repository.local.LocalBookFileAlreadyExistsException
++import com.purecopy.reader.data.repository.local.LocalBookFileStore
++import com.purecopy.reader.data.repository.local.LocalBookFormat
++import com.purecopy.reader.data.repository.local.LocalBookSizeMismatchException
++import kotlinx.coroutines.runBlocking
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TemporaryFolder
++import java.io.ByteArrayInputStream
++import java.io.File
++import java.io.IOException
++import java.io.InputStream
++import java.security.MessageDigest
++
++class LocalBookFileStoreTest {
++    @get:Rule
++    val temporaryFolder = TemporaryFolder()
++
++    @Test
++    fun copiesOriginalFileAndReturnsStableRelativePathAndHash() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        val payload = "A2 local import: 测试内容\n第二行".toByteArray(Charsets.UTF_8)
++        val store = LocalBookFileStore(root)
++
++        val result = store.storeOriginal(
++            bookId = "book_001",
++            originalFileName = "Novel.txt",
++            format = LocalBookFormat.TXT,
++            source = ByteArrayInputStream(payload),
++            expectedSizeBytes = payload.size.toLong(),
++        )
++
++        val storedFile = File(temporaryFolder.root, result.relativePath)
++        assertTrue(storedFile.isFile)
++        assertEquals(payload.toList(), storedFile.readBytes().toList())
++        assertEquals(payload.size.toLong(), result.sizeBytes)
++        assertEquals(sha256(payload), result.sha256)
++        assertEquals("library/book_001/original/source.txt", result.relativePath)
++        assertEquals("Novel.txt", result.originalFileName)
++        assertTrue(File(root, "book_001/original/source.txt.part").exists().not())
++    }
++
++    @Test
++    fun rejectsEmptyInputAndDoesNotPublishFinalFile() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        val store = LocalBookFileStore(root)
++
++        val error = runCatching {
++            store.storeOriginal(
++                bookId = "empty_book",
++                originalFileName = "empty.txt",
++                format = LocalBookFormat.TXT,
++                source = ByteArrayInputStream(ByteArray(0)),
++            )
++        }.exceptionOrNull()
++
++        assertTrue(error is EmptyLocalBookException)
++        assertFalse(File(root, "empty_book/original/source.txt").exists())
++        assertFalse(File(root, "empty_book/original/source.txt.part").exists())
++    }
++
++    @Test
++    fun removesPartialFileWhenSourceReadFails() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        val store = LocalBookFileStore(root)
++        val brokenStream = object : InputStream() {
++            private var delivered = false
++            override fun read(): Int {
++                if (!delivered) {
++                    delivered = true
++                    return 'A'.code
++                }
++                throw IOException("simulated source failure")
++            }
++        }
++
++        val error = runCatching {
++            store.storeOriginal(
++                bookId = "broken_book",
++                originalFileName = "broken.txt",
++                format = LocalBookFormat.TXT,
++                source = brokenStream,
++            )
++        }.exceptionOrNull()
++
++        assertTrue(error is IOException)
++        assertFalse(File(root, "broken_book/original/source.txt").exists())
++        assertFalse(File(root, "broken_book/original/source.txt.part").exists())
++    }
++
++    @Test
++    fun rejectsMismatchBetweenProviderSizeAndCopiedBytes() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        val store = LocalBookFileStore(root)
++
++        val error = runCatching {
++            store.storeOriginal(
++                bookId = "changed_book",
++                originalFileName = "changed.txt",
++                format = LocalBookFormat.TXT,
++                source = ByteArrayInputStream("actual".toByteArray()),
++                expectedSizeBytes = 99L,
++            )
++        }.exceptionOrNull()
++
++        assertTrue(error is LocalBookSizeMismatchException)
++        assertFalse(File(root, "changed_book/original/source.txt").exists())
++        assertFalse(File(root, "changed_book/original/source.txt.part").exists())
++    }
++
++    @Test
++    fun refusesToOverwriteAnExistingOriginalFile() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        val store = LocalBookFileStore(root)
++        store.storeOriginal(
++            bookId = "same_book",
++            originalFileName = "one.txt",
++            format = LocalBookFormat.TXT,
++            source = ByteArrayInputStream("first".toByteArray()),
++        )
++
++        val error = runCatching {
++            store.storeOriginal(
++                bookId = "same_book",
++                originalFileName = "two.txt",
++                format = LocalBookFormat.TXT,
++                source = ByteArrayInputStream("second".toByteArray()),
++            )
++        }.exceptionOrNull()
++
++        assertTrue(error is LocalBookFileAlreadyExistsException)
++        assertEquals("first", File(root, "same_book/original/source.txt").readText())
++    }
++
++    @Test
++    fun reportsCopyProgressAndUnknownTotalAsZero() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        val progress = mutableListOf<Pair<Long, Long>>()
++        val payload = ByteArray(600 * 1024) { (it % 251).toByte() }
++
++        LocalBookFileStore(root).storeOriginal(
++            bookId = "progress_book",
++            originalFileName = "large.txt",
++            format = LocalBookFormat.TXT,
++            source = ByteArrayInputStream(payload),
++            expectedSizeBytes = null,
++            onProgress = { copied, total -> progress += copied to total },
++        )
++
++        assertTrue(progress.isNotEmpty())
++        assertEquals(payload.size.toLong(), progress.last().first)
++        assertTrue(progress.all { it.second == 0L })
++    }
++
++    @Test
++    fun rejectsUnsafeBookIdsAndStillClosesTheInputStream() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        var closed = false
++        val input = object : ByteArrayInputStream("payload".toByteArray()) {
++            override fun close() {
++                closed = true
++                super.close()
++            }
++        }
++
++        val error = runCatching {
++            LocalBookFileStore(root).storeOriginal(
++                bookId = "../outside",
++                originalFileName = "unsafe.txt",
++                format = LocalBookFormat.TXT,
++                source = input,
++            )
++        }.exceptionOrNull()
++
++        assertTrue(error is IllegalArgumentException)
++        assertTrue(closed)
++        assertFalse(File(temporaryFolder.root, "outside/original/source.txt").exists())
++    }
++
++    private fun sha256(bytes: ByteArray): String = MessageDigest
++        .getInstance("SHA-256")
++        .digest(bytes)
++        .joinToString(separator = "") { "%02x".format(it.toInt() and 0xff) }
++}
+diff --git a/app/src/test/java/com/purecopy/reader/LocalBookFormatTest.kt b/app/src/test/java/com/purecopy/reader/LocalBookFormatTest.kt
+new file mode 100644
+index 0000000..704f4bc
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/LocalBookFormatTest.kt
+@@ -0,0 +1,59 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.data.repository.local.LocalBookFileName
++import com.purecopy.reader.data.repository.local.LocalBookFormat
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class LocalBookFormatTest {
++    @Test
++    fun detectsSupportedExtensionsCaseInsensitively() {
++        assertEquals(LocalBookFormat.TXT, LocalBookFormat.detect("Novel.TXT"))
++        assertEquals(LocalBookFormat.MARKDOWN, LocalBookFormat.detect("notes.Markdown"))
++        assertEquals(LocalBookFormat.EPUB, LocalBookFormat.detect("book.epub"))
++        assertEquals(LocalBookFormat.DOCX, LocalBookFormat.detect("book.DOCX"))
++        assertEquals(LocalBookFormat.CBZ, LocalBookFormat.detect("comic.cbz"))
++        assertEquals(LocalBookFormat.PDF, LocalBookFormat.detect("scan.pdf"))
++        assertEquals(LocalBookFormat.MOBI, LocalBookFormat.detect("reader.azw3"))
++    }
++
++    @Test
++    fun usesMimeTypeWhenExtensionCannotIdentifyFormat() {
++        assertEquals(
++            LocalBookFormat.EPUB,
++            LocalBookFormat.detect("download", "application/epub+zip"),
++        )
++        assertEquals(
++            LocalBookFormat.PDF,
++            LocalBookFormat.detect("document", "application/pdf; charset=binary"),
++        )
++    }
++
++    @Test
++    fun recognizedExtensionTakesPrecedenceOverGenericOrIncorrectMime() {
++        assertEquals(
++            LocalBookFormat.TXT,
++            LocalBookFormat.detect("novel.txt", "application/octet-stream"),
++        )
++        assertEquals(
++            LocalBookFormat.PDF,
++            LocalBookFormat.detect("document.pdf", "text/plain"),
++        )
++    }
++
++    @Test
++    fun unsupportedFormatsAreRejected() {
++        assertNull(LocalBookFormat.detect("archive.zip", "application/zip"))
++        assertNull(LocalBookFormat.detect("unknown", "application/octet-stream"))
++        assertNull(LocalBookFormat.fromCanonicalExtension("exe"))
++    }
++
++    @Test
++    fun sanitizesProviderDisplayNamesWithoutUsingThemAsStoragePaths() {
++        assertEquals("novel.txt", LocalBookFileName.safeDisplayName("../../private/novel.txt"))
++        assertEquals("Imported book", LocalBookFileName.safeDisplayName("  "))
++        assertEquals("My Novel", LocalBookFileName.suggestedTitle("My Novel.epub"))
++        assertEquals("Imported book", LocalBookFileName.suggestedTitle(".epub"))
++    }
++}

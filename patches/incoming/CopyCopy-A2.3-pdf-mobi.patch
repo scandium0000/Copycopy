@@ -1,0 +1,824 @@
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt
+index 583303e..015341b 100644
+--- a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt
+@@ -51,11 +51,17 @@ data class ParsedLocalBook(
+     val assets: List<LocalAssetEntity>,
+ )
+ 
+-/**
+- * Version-1 parser for text, Markdown, EPUB, DOCX and CBZ.
+- * PDF and Mobipocket-family parsing are intentionally deferred to the next parser milestone.
+- */
+-class LocalBookParser(private val contentStore: LocalBookContentStore) {
++/** Version-1 parser for text, Markdown, EPUB, DOCX, CBZ, PDF and DRM-free MOBI7. */
++class LocalBookParser(
++    private val contentStore: LocalBookContentStore,
++    pdfPageSourceFactory: LocalPdfPageSourceFactory? = null,
++) {
++
++    private val pdfParser = LocalPdfDocumentParser(
++        contentStore = contentStore,
++        pageSourceFactory = pdfPageSourceFactory ?: AndroidPdfPageSourceFactory,
++    )
++    private val mobiReader = MobipocketDocumentReader()
+ 
+     fun parse(book: LocalBookEntity, originalFile: File): ParsedLocalBook {
+         require(originalFile.isFile) { "Original local-book file does not exist" }
+@@ -70,11 +76,11 @@ class LocalBookParser(private val contentStore: LocalBookContentStore) {
+             LocalBookFormat.EPUB -> parseEpub(book, originalFile, assets)
+             LocalBookFormat.DOCX -> parseDocx(book, originalFile, assets)
+             LocalBookFormat.CBZ -> parseCbz(book, originalFile, assets)
+-            LocalBookFormat.PDF, LocalBookFormat.MOBI ->
+-                throw UnsupportedOperationException("${book.format} parsing is scheduled for parser milestone A2.3")
++            LocalBookFormat.PDF -> pdfParser.parse(book, originalFile)
++            LocalBookFormat.MOBI -> parseMobi(book, originalFile)
+         }
+         require(parsed.chapters.isNotEmpty()) { "No readable chapters were found" }
+-        return parsed.copy(assets = assets.values.toList())
++        return parsed.copy(assets = (parsed.assets + assets.values).distinctBy { it.assetId })
+     }
+ 
+     private fun parsePlainText(book: LocalBookEntity, source: String): ParsedLocalBook {
+@@ -167,6 +173,69 @@ class LocalBookParser(private val contentStore: LocalBookContentStore) {
+         return ParsedLocalBook(documentTitle ?: book.title.ifBlank { chapterTitle }, book.author, listOf(chapter), emptyList())
+     }
+ 
++    private fun parseMobi(book: LocalBookEntity, file: File): ParsedLocalBook {
++        val document = mobiReader.read(file)
++        val htmlText = mobipocketHtmlToText(document.text)
++        val enrichedBook = book.copy(
++            title = document.title.ifBlank { book.title },
++            author = document.author.ifBlank { book.author },
++        )
++        return parsePlainText(enrichedBook, htmlText).copy(
++            title = document.title.ifBlank { book.title.ifBlank { fileTitle(book.originalFileName) } },
++            author = document.author.ifBlank { book.author },
++        )
++    }
++
++    /** Converts the supported MOBI7 HTML subset into reader paragraphs without loading resources. */
++    private fun mobipocketHtmlToText(source: String): String {
++        val withoutUnsafeOrLargeSections = source
++            .replace(Regex("(?is)<script\\b[^>]*>.*?</script\\s*>"), "\n")
++            .replace(Regex("(?is)<style\\b[^>]*>.*?</style\\s*>"), "\n")
++            .replace(Regex("(?s)<!--.*?-->"), "")
++        val withParagraphBreaks = withoutUnsafeOrLargeSections
++            .replace(Regex("(?i)<\\s*br\\b[^>]*>|<\\s*hr\\b[^>]*>"), "\n")
++            .replace(Regex("(?i)</\\s*(p|div|h[1-6]|li|tr|blockquote|section|article)\\s*>"), "\n\n")
++            .replace(Regex("(?i)<\\s*(p|div|h[1-6]|li|blockquote|section|article)\\b[^>]*>"), "\n")
++            .replace(Regex("(?s)<[^>]{0,4096}>"), "")
++        return decodeHtmlEntities(withParagraphBreaks)
++            .replace('\u00A0', ' ')
++            .replace(Regex("[\\t ]+\\n"), "\n")
++            .replace(Regex("\\n{3,}"), "\n\n")
++            .trim()
++    }
++
++    private fun decodeHtmlEntities(source: String): String = source.replace(
++        Regex("&(#x[0-9a-fA-F]+|#\\d+|amp|lt|gt|quot|apos|nbsp|rsquo|lsquo|rdquo|ldquo|mdash|ndash|hellip|copy|reg);", RegexOption.IGNORE_CASE),
++    ) { match ->
++        val name = match.groupValues[1]
++        when {
++            name.startsWith("#x", true) -> runCatching {
++                String(Character.toChars(name.substring(2).toInt(16)))
++            }.getOrDefault("�")
++            name.startsWith("#") -> runCatching {
++                String(Character.toChars(name.substring(1).toInt()))
++            }.getOrDefault("�")
++            else -> when (name.lowercase(Locale.ROOT)) {
++                "amp" -> "&"
++                "lt" -> "<"
++                "gt" -> ">"
++                "quot" -> "\""
++                "apos" -> "'"
++                "nbsp" -> " "
++                "rsquo" -> "’"
++                "lsquo" -> "‘"
++                "rdquo" -> "”"
++                "ldquo" -> "“"
++                "mdash" -> "—"
++                "ndash" -> "–"
++                "hellip" -> "…"
++                "copy" -> "©"
++                "reg" -> "®"
++                else -> match.value
++            }
++        }
++    }
++
+     private fun parseDocx(
+         book: LocalBookEntity,
+         file: File,
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalPdfDocumentParser.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalPdfDocumentParser.kt
+new file mode 100644
+index 0000000..79f6b0f
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalPdfDocumentParser.kt
+@@ -0,0 +1,175 @@
++package com.purecopy.reader.data.repository.local.parser
++
++import android.graphics.Bitmap
++import android.graphics.pdf.PdfRenderer
++import android.os.ParcelFileDescriptor
++import com.purecopy.reader.core.database.LocalBookEntity
++import com.purecopy.reader.domain.model.MangaChapterContent
++import com.purecopy.reader.domain.model.MangaPage
++import java.io.ByteArrayInputStream
++import java.io.ByteArrayOutputStream
++import java.io.Closeable
++import java.io.File
++import java.io.OutputStream
++import java.util.Locale
++
++/** Injectable seam keeps the page pipeline JVM-testable without mocking Android's native renderer. */
++interface LocalPdfPageSource : Closeable {
++    val pageCount: Int
++    fun renderPageAsPng(pageIndex: Int): ByteArray
++}
++
++fun interface LocalPdfPageSourceFactory {
++    fun open(file: File): LocalPdfPageSource
++}
++
++/**
++ * Renders PDF pages to bounded PNG assets. PdfRenderer is available from API 21,
++ * so this works with Copycopy's minSdk 26 without another native PDF dependency.
++ * PDF text extraction is intentionally not claimed: pages are represented as fixed pages.
++ */
++class LocalPdfDocumentParser(
++    private val contentStore: LocalBookContentStore,
++    private val pageSourceFactory: LocalPdfPageSourceFactory = AndroidPdfPageSourceFactory,
++) {
++
++    fun parse(book: LocalBookEntity, file: File): ParsedLocalBook {
++        require(file.isFile && file.length() in 1..MAX_PDF_SOURCE_BYTES) {
++            "PDF file is empty or exceeds the supported size limit"
++        }
++
++        pageSourceFactory.open(file).use { pageSource ->
++            val pageCount = pageSource.pageCount
++            require(pageCount in 1..MAX_PDF_PAGES) { "PDF page count is outside the supported range" }
++            val assets = ArrayList<com.purecopy.reader.core.database.LocalAssetEntity>(pageCount)
++            val pages = ArrayList<MangaPage>(pageCount)
++            var totalBytes = 0L
++
++            for (pageIndex in 0 until pageCount) {
++                val pngBytes = pageSource.renderPageAsPng(pageIndex)
++                require(pngBytes.isNotEmpty() && pngBytes.size <= MAX_PDF_PAGE_BYTES) {
++                    "Rendered PDF page is empty or exceeds the page-size limit"
++                }
++                totalBytes += pngBytes.size.toLong()
++                require(totalBytes <= MAX_PDF_TOTAL_RENDERED_BYTES) {
++                    "Rendered PDF pages exceed the local storage budget"
++                }
++
++                val assetId = "asset-%04d".format(Locale.ROOT, pageIndex + 1)
++                val asset = contentStore.storeAsset(
++                    bookId = book.bookId,
++                    parserVersion = book.parserVersion,
++                    assetId = assetId,
++                    extension = "png",
++                    mimeType = "image/png",
++                    source = ByteArrayInputStream(pngBytes),
++                    maxBytes = MAX_PDF_PAGE_BYTES.toLong(),
++                )
++                assets += asset
++                pages += MangaPage(
++                    index = pageIndex,
++                    imageUrl = "",
++                    localPath = asset.storageRelativePath,
++                )
++            }
++
++            val chapterId = "chapter-0001"
++            val title = book.title.ifBlank { file.nameWithoutExtension.ifBlank { "PDF 文档" } }
++            val chapter = ParsedLocalChapter(
++                chapterId = chapterId,
++                title = title,
++                orderIndex = 0,
++                sourceCharLength = 0,
++                payload = ParsedMangaPayload(
++                    MangaChapterContent(
++                        chapterId = chapterId,
++                        chapterName = title,
++                        pages = pages,
++                    ),
++                ),
++            )
++            return ParsedLocalBook(
++                title = title,
++                author = book.author,
++                chapters = listOf(chapter),
++                assets = assets,
++            )
++        }
++    }
++
++    companion object {
++        private const val MAX_PDF_SOURCE_BYTES = 128L * 1024L * 1024L
++        private const val MAX_PDF_PAGES = 4_000
++        private const val MAX_PDF_PAGE_BYTES = 24 * 1024 * 1024
++        private const val MAX_PDF_TOTAL_RENDERED_BYTES = 512L * 1024L * 1024L
++    }
++}
++
++internal object AndroidPdfPageSourceFactory : LocalPdfPageSourceFactory {
++    override fun open(file: File): LocalPdfPageSource = AndroidPdfPageSource(file)
++}
++
++private class AndroidPdfPageSource(file: File) : LocalPdfPageSource {
++    private val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
++    private val renderer: PdfRenderer = try {
++        PdfRenderer(descriptor)
++    } catch (error: Throwable) {
++        runCatching { descriptor.close() }
++        throw error
++    }
++
++    override val pageCount: Int
++        get() = renderer.pageCount
++
++    override fun renderPageAsPng(pageIndex: Int): ByteArray {
++        val page = renderer.openPage(pageIndex)
++        var bitmap: Bitmap? = null
++        try {
++            require(page.width > 0 && page.height > 0) { "PDF page has invalid dimensions" }
++            val scale = minOf(
++                1.0,
++                MAX_PAGE_DIMENSION.toDouble() / maxOf(page.width, page.height).toDouble(),
++            )
++            val width = (page.width * scale).toInt().coerceAtLeast(1)
++            val height = (page.height * scale).toInt().coerceAtLeast(1)
++            require(width.toLong() * height.toLong() <= MAX_PAGE_PIXELS) {
++                "PDF page pixel count exceeds the supported limit"
++            }
++
++            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
++            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
++
++            val output = LimitedByteArrayOutputStream(MAX_PDF_PAGE_BYTES)
++            val compressed = bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
++            require(compressed && output.size() > 0) { "Unable to render PDF page" }
++            return output.toByteArray()
++        } finally {
++            bitmap?.recycle()
++            page.close()
++        }
++    }
++
++    override fun close() {
++        renderer.close()
++    }
++
++    private class LimitedByteArrayOutputStream(private val maximumBytes: Int) : ByteArrayOutputStream() {
++        override fun write(value: Int) {
++            check(size() < maximumBytes) { "Rendered PDF page exceeds the page-size limit" }
++            super.write(value)
++        }
++
++        override fun write(buffer: ByteArray, offset: Int, length: Int) {
++            check(length >= 0 && size().toLong() + length <= maximumBytes) {
++                "Rendered PDF page exceeds the page-size limit"
++            }
++            super.write(buffer, offset, length)
++        }
++    }
++
++    companion object {
++        private const val MAX_PAGE_DIMENSION = 2_048
++        private const val MAX_PAGE_PIXELS = 4_194_304L
++        private const val MAX_PDF_PAGE_BYTES = 24 * 1024 * 1024
++    }
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/parser/MobipocketDocumentReader.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/MobipocketDocumentReader.kt
+new file mode 100644
+index 0000000..7adea2f
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/parser/MobipocketDocumentReader.kt
+@@ -0,0 +1,268 @@
++package com.purecopy.reader.data.repository.local.parser
++
++import java.io.File
++import java.io.RandomAccessFile
++import java.nio.ByteBuffer
++import java.nio.charset.Charset
++import java.nio.charset.CodingErrorAction
++import java.nio.charset.StandardCharsets
++
++/** Parsed text and optional metadata from a DRM-free MOBI7/PalmDOC PDB container. */
++data class MobipocketDocument(
++    val title: String,
++    val author: String,
++    val text: String,
++)
++
++/**
++ * Conservative reader for unencrypted PalmDOC/MOBI7 files.
++ * HUFF/CDIC, KF8/AZW3, hybrid files and encrypted books are rejected explicitly.
++ */
++class MobipocketDocumentReader {
++
++    fun read(file: File): MobipocketDocument {
++        require(file.isFile && file.length() >= PDB_HEADER_BYTES) { "MOBI/PDB file is truncated" }
++        require(file.length() <= MAX_FILE_BYTES) { "MOBI/PDB file exceeds the supported size limit" }
++
++        RandomAccessFile(file, "r").use { input ->
++            val fileLength = input.length()
++            val header = ByteArray(PDB_HEADER_BYTES)
++            input.readFully(header)
++            val title = header.copyOfRange(0, 32)
++                .takeWhile { it != 0.toByte() }
++                .toByteArray()
++                .toString(Charsets.ISO_8859_1)
++                .trim()
++                .ifBlank { file.nameWithoutExtension }
++
++            val type = header.copyOfRange(60, 64).toString(Charsets.US_ASCII)
++            val creator = header.copyOfRange(64, 68).toString(Charsets.US_ASCII)
++            require((type == "BOOK" && creator == "MOBI") || (type == "TEXt" && creator == "REAd")) {
++                "File is not a supported Mobipocket/PalmDOC database"
++            }
++
++            val recordCount = u16(header, 76)
++            require(recordCount in 2..MAX_RECORDS) { "MOBI/PDB record table is invalid" }
++            val tableEnd = PDB_HEADER_BYTES.toLong() + recordCount.toLong() * RECORD_INFO_BYTES
++            require(tableEnd <= fileLength) { "MOBI/PDB record table is truncated" }
++
++            input.seek(PDB_HEADER_BYTES.toLong())
++            val offsets = ArrayList<Long>(recordCount)
++            repeat(recordCount) {
++                val entry = ByteArray(RECORD_INFO_BYTES)
++                input.readFully(entry)
++                offsets += u32(entry, 0)
++            }
++            require(offsets.first() >= tableEnd) { "MOBI/PDB data overlaps its record table" }
++            require(offsets.zipWithNext().all { (left, right) -> left < right }) {
++                "MOBI/PDB record offsets are not strictly increasing"
++            }
++            require(offsets.last() < fileLength) { "MOBI/PDB record offset is outside the file" }
++
++            fun readRecord(index: Int): ByteArray {
++                require(index in offsets.indices) { "MOBI/PDB record index is out of range" }
++                val start = offsets[index]
++                val end = offsets.getOrNull(index + 1) ?: fileLength
++                val size = end - start
++                require(size in 1..MAX_RECORD_BYTES.toLong()) { "MOBI/PDB record size is invalid" }
++                return ByteArray(size.toInt()).also { bytes ->
++                    input.seek(start)
++                    input.readFully(bytes)
++                }
++            }
++
++            val record0 = readRecord(0)
++            require(record0.size >= PALMDOC_HEADER_BYTES) { "MOBI/PDB text header is truncated" }
++            val compression = u16(record0, 0)
++            val expectedTextBytes = u32(record0, 4)
++            val textRecordCount = u16(record0, 8)
++            val recordSize = u16(record0, 10).takeIf { it > 0 } ?: DEFAULT_TEXT_RECORD_BYTES
++            val encryption = u16(record0, 12)
++
++            if (encryption != 0) {
++                throw UnsupportedOperationException("DRM-encrypted MOBI/AZW files are not supported")
++            }
++            require(expectedTextBytes in 1L..MAX_TEXT_BYTES) { "MOBI text length is invalid or too large" }
++            require(textRecordCount in 1..(recordCount - 1)) { "MOBI text record count is invalid" }
++            require(recordSize in 1..MAX_TEXT_RECORD_BYTES) { "MOBI text record size is invalid" }
++            require(1 + textRecordCount <= recordCount) { "MOBI text records are missing" }
++
++            val hasMobiHeader = record0.size >= MOBI_HEADER_START + 8 &&
++                record0.copyOfRange(MOBI_HEADER_START, MOBI_HEADER_START + 4).toString(Charsets.US_ASCII) == "MOBI"
++            var encodingCode = DEFAULT_ENCODING_WINDOWS_1252
++            var author = ""
++            var metadataTitle = ""
++            if (hasMobiHeader) {
++                val mobiHeaderLength = u32(record0, MOBI_HEADER_START + 4)
++                require(mobiHeaderLength >= 24 && MOBI_HEADER_START.toLong() + mobiHeaderLength <= record0.size.toLong()) {
++                    "MOBI header length is invalid"
++                }
++                encodingCode = u32(record0, MOBI_HEADER_START + 12)
++                val mobiVersion = if (mobiHeaderLength >= 40) u32(record0, MOBI_HEADER_START + 36) else 0L
++                if (mobiVersion >= KF8_MIN_VERSION) {
++                    throw UnsupportedOperationException("KF8/AZW3 and hybrid MOBI files are not supported yet")
++                }
++                val exthOffset = (MOBI_HEADER_START + mobiHeaderLength).toInt()
++                if (exthOffset + EXTH_HEADER_BYTES <= record0.size &&
++                    record0.copyOfRange(exthOffset, exthOffset + 4).toString(Charsets.US_ASCII) == "EXTH"
++                ) {
++                    val metadataCharset = when (encodingCode) {
++                        ENCODING_UTF8 -> StandardCharsets.UTF_8
++                        DEFAULT_ENCODING_WINDOWS_1252 -> Charset.forName("windows-1252")
++                        else -> StandardCharsets.ISO_8859_1
++                    }
++                    val metadata = readExth(record0, exthOffset, metadataCharset)
++                    author = metadata[EXTH_AUTHOR].orEmpty()
++                    metadataTitle = metadata[EXTH_UPDATED_TITLE].orEmpty()
++                }
++            }
++
++            if (compression == HUFF_CDIC_COMPRESSION) {
++                throw UnsupportedOperationException("MOBI HUFF/CDIC compression is not supported by this parser version")
++            }
++            require(compression == COMPRESSION_NONE || compression == COMPRESSION_PALMDOC) {
++                "Unknown MOBI compression method"
++            }
++
++            val allText = ByteArray(expectedTextBytes.toInt())
++            var written = 0
++            for (recordIndex in 1..textRecordCount) {
++                val compressed = readRecord(recordIndex)
++                val remaining = allText.size - written
++                require(compressed.size <= recordSize) { "MOBI text record exceeds its declared record size" }
++                val decoded = when (compression) {
++                    COMPRESSION_NONE -> compressed
++                    COMPRESSION_PALMDOC -> decompressPalmDoc(compressed, minOf(recordSize, remaining))
++                    else -> error("Validated compression mode became unavailable")
++                }
++                require(decoded.size <= remaining) { "MOBI text exceeds its declared length" }
++                decoded.copyInto(allText, destinationOffset = written)
++                written += decoded.size
++            }
++            require(written == allText.size) { "MOBI text length does not match its header" }
++
++            val charset = when (encodingCode) {
++                ENCODING_UTF8 -> StandardCharsets.UTF_8
++                DEFAULT_ENCODING_WINDOWS_1252 -> Charset.forName("windows-1252")
++                else -> throw UnsupportedOperationException("MOBI text encoding $encodingCode is not supported")
++            }
++            val text = charset.newDecoder()
++                .onMalformedInput(CodingErrorAction.REPORT)
++                .onUnmappableCharacter(CodingErrorAction.REPORT)
++                .decode(ByteBuffer.wrap(allText))
++                .toString()
++
++            return MobipocketDocument(
++                title = metadataTitle.ifBlank { title },
++                author = author,
++                text = text,
++            )
++        }
++    }
++
++    private fun readExth(record0: ByteArray, offset: Int, charset: Charset): Map<Int, String> {
++        val totalLength = u32(record0, offset + 4)
++        val count = u32(record0, offset + 8)
++        require(totalLength >= EXTH_HEADER_BYTES && offset.toLong() + totalLength <= record0.size) {
++            "MOBI EXTH metadata block is invalid"
++        }
++        require(count <= MAX_EXTH_RECORDS) { "MOBI EXTH metadata contains too many fields" }
++        val values = mutableMapOf<Int, String>()
++        var cursor = offset + EXTH_HEADER_BYTES
++        val end = offset + totalLength.toInt()
++        repeat(count.toInt()) {
++            require(cursor + 8 <= end) { "MOBI EXTH field header is truncated" }
++            val type = u32(record0, cursor).toInt()
++            val length = u32(record0, cursor + 4)
++            require(length >= 8 && cursor.toLong() + length <= end) { "MOBI EXTH field length is invalid" }
++            if (type == EXTH_AUTHOR || type == EXTH_UPDATED_TITLE) {
++                val valueStart = cursor + 8
++                val valueEnd = cursor + length.toInt()
++                val valueBytes = record0.copyOfRange(valueStart, valueEnd)
++                val value = charset.newDecoder()
++                    .onMalformedInput(CodingErrorAction.REPLACE)
++                    .onUnmappableCharacter(CodingErrorAction.REPLACE)
++                    .decode(ByteBuffer.wrap(valueBytes))
++                    .toString()
++                    .trim('\u0000', ' ', '\t', '\r', '\n')
++                if (value.isNotBlank()) values.putIfAbsent(type, value)
++            }
++            cursor += length.toInt()
++        }
++        return values
++    }
++
++    private fun decompressPalmDoc(input: ByteArray, maxOutputBytes: Int): ByteArray {
++        val output = ByteArray(maxOutputBytes)
++        var outputSize = 0
++        var inputIndex = 0
++
++        fun emit(value: Int) {
++            require(outputSize < output.size) { "PalmDOC record expands beyond its declared limit" }
++            output[outputSize++] = value.toByte()
++        }
++
++        while (inputIndex < input.size) {
++            val value = input[inputIndex++].toInt() and 0xff
++            when {
++                value == 0 -> emit(0)
++                value in 1..8 -> {
++                    require(inputIndex + value <= input.size) { "PalmDOC literal run is truncated" }
++                    require(outputSize + value <= output.size) { "PalmDOC record expands beyond its declared limit" }
++                    repeat(value) { emit(input[inputIndex++].toInt() and 0xff) }
++                }
++                value in 9..0x7f -> emit(value)
++                value in 0x80..0xbf -> {
++                    require(inputIndex < input.size) { "PalmDOC back-reference is truncated" }
++                    val pair = (value shl 8) or (input[inputIndex++].toInt() and 0xff)
++                    val distance = (pair and 0x3fff) ushr 3
++                    val length = (pair and 0x07) + 3
++                    require(distance in 1..outputSize) { "PalmDOC back-reference points outside decoded text" }
++                    require(outputSize + length <= output.size) { "PalmDOC record expands beyond its declared limit" }
++                    repeat(length) { emit(output[outputSize - distance].toInt() and 0xff) }
++                }
++                else -> {
++                    emit(0x20)
++                    emit(value xor 0x80)
++                }
++            }
++        }
++        return output.copyOf(outputSize)
++    }
++
++    private fun u16(bytes: ByteArray, offset: Int): Int {
++        require(offset >= 0 && offset + 2 <= bytes.size) { "MOBI field is outside its record" }
++        return ((bytes[offset].toInt() and 0xff) shl 8) or (bytes[offset + 1].toInt() and 0xff)
++    }
++
++    private fun u32(bytes: ByteArray, offset: Int): Long {
++        require(offset >= 0 && offset + 4 <= bytes.size) { "MOBI field is outside its record" }
++        return ((bytes[offset].toLong() and 0xffL) shl 24) or
++            ((bytes[offset + 1].toLong() and 0xffL) shl 16) or
++            ((bytes[offset + 2].toLong() and 0xffL) shl 8) or
++            (bytes[offset + 3].toLong() and 0xffL)
++    }
++
++    companion object {
++        private const val PDB_HEADER_BYTES = 78
++        private const val RECORD_INFO_BYTES = 8
++        private const val PALMDOC_HEADER_BYTES = 16
++        private const val MOBI_HEADER_START = 16
++        private const val EXTH_HEADER_BYTES = 12
++        private const val MAX_RECORDS = 8192
++        private const val MAX_RECORD_BYTES = 64 * 1024 * 1024
++        private const val MAX_FILE_BYTES = 96L * 1024L * 1024L
++        private const val MAX_TEXT_BYTES = 64L * 1024L * 1024L
++        private const val MAX_TEXT_RECORD_BYTES = 16 * 1024
++        private const val DEFAULT_TEXT_RECORD_BYTES = 4096
++        private const val DEFAULT_ENCODING_WINDOWS_1252 = 1252L
++        private const val ENCODING_UTF8 = 65001L
++        private const val COMPRESSION_NONE = 1
++        private const val COMPRESSION_PALMDOC = 2
++        private const val HUFF_CDIC_COMPRESSION = 0x4448
++        private const val KF8_MIN_VERSION = 8L
++        private const val EXTH_AUTHOR = 100
++        private const val EXTH_UPDATED_TITLE = 503
++        private const val MAX_EXTH_RECORDS = 4096L
++    }
++}
+diff --git a/app/src/test/java/com/purecopy/reader/LocalBookParserTest.kt b/app/src/test/java/com/purecopy/reader/LocalBookParserTest.kt
+index a45217b..a4e8aad 100644
+--- a/app/src/test/java/com/purecopy/reader/LocalBookParserTest.kt
++++ b/app/src/test/java/com/purecopy/reader/LocalBookParserTest.kt
+@@ -3,6 +3,8 @@ package com.purecopy.reader
+ import com.purecopy.reader.core.database.LocalBookEntity
+ import com.purecopy.reader.data.repository.local.parser.LocalBookContentStore
+ import com.purecopy.reader.data.repository.local.parser.LocalBookParser
++import com.purecopy.reader.data.repository.local.parser.LocalPdfPageSource
++import com.purecopy.reader.data.repository.local.parser.LocalPdfPageSourceFactory
+ import com.purecopy.reader.data.repository.local.parser.ParsedMangaPayload
+ import com.purecopy.reader.data.repository.local.parser.ParsedNovelPayload
+ import com.purecopy.reader.domain.model.NovelBlock
+@@ -231,10 +233,30 @@ class LocalBookParserTest {
+     }
+ 
+     @Test
+-    fun pdfParsingIsExplicitlyDeferredToA23() {
+-        val file = File(root, "sample.pdf").apply { writeBytes("%PDF-1.7".toByteArray()) }
+-        val error = runCatching { parser.parse(book("PDF", "sample.pdf"), file) }.exceptionOrNull()
+-        assertTrue(error is UnsupportedOperationException)
++    fun parsesPdfPagesToVersionedFixedPageAssetsAndClosesSource() {
++        val pngPages = listOf(
++            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2),
++            byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 3, 4),
++        )
++        lateinit var fakeSource: FakePdfPageSource
++        val pdfParser = LocalBookParser(
++            contentStore = store,
++            pdfPageSourceFactory = LocalPdfPageSourceFactory {
++                FakePdfPageSource(pngPages).also { fakeSource = it }
++            },
++        )
++        val file = File(root, "sample.pdf").apply { writeBytes("%PDF-1.7 test".toByteArray()) }
++        val result = pdfParser.parse(book("PDF", "sample.pdf"), file)
++        val content = (result.chapters.single().payload as ParsedMangaPayload).content
++
++        assertEquals(2, content.pages.size)
++        assertEquals(listOf(0, 1), content.pages.map { it.index })
++        assertEquals(2, result.assets.size)
++        assertTrue(fakeSource.closed)
++        content.pages.forEachIndexed { index, page ->
++            assertNotNull(page.localPath)
++            assertTrue(store.resolve(page.localPath!!).readBytes().contentEquals(pngPages[index]))
++        }
+     }
+ 
+     private fun parse(format: String, name: String, bytes: ByteArray) : com.purecopy.reader.data.repository.local.parser.ParsedLocalBook {
+@@ -274,4 +296,12 @@ class LocalBookParserTest {
+     private fun hash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
+         .digest(bytes)
+         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
++    private class FakePdfPageSource(private val pages: List<ByteArray>) : LocalPdfPageSource {
++        var closed: Boolean = false
++            private set
++        override val pageCount: Int get() = pages.size
++        override fun renderPageAsPng(pageIndex: Int): ByteArray = pages[pageIndex]
++        override fun close() { closed = true }
++    }
++
+ }
+diff --git a/app/src/test/java/com/purecopy/reader/MobipocketDocumentReaderTest.kt b/app/src/test/java/com/purecopy/reader/MobipocketDocumentReaderTest.kt
+new file mode 100644
+index 0000000..469e791
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/MobipocketDocumentReaderTest.kt
+@@ -0,0 +1,190 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.core.database.LocalBookEntity
++import com.purecopy.reader.data.repository.local.parser.LocalBookContentStore
++import com.purecopy.reader.data.repository.local.parser.LocalBookParser
++import com.purecopy.reader.data.repository.local.parser.MobipocketDocumentReader
++import com.purecopy.reader.data.repository.local.parser.ParsedNovelPayload
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import java.io.File
++import java.nio.file.Files
++
++class MobipocketDocumentReaderTest {
++    private val reader = MobipocketDocumentReader()
++
++    @Test
++    fun readsUncompressedMobi7TextAndExthMetadata() {
++        val file = tempMobi(
++            compression = 1,
++            text = "<h1>Chapter One</h1><p>Hello MOBI &amp; EPUB.</p>",
++            author = "Test Author",
++            metadataTitle = "MOBI Fixture",
++        )
++        val result = reader.read(file)
++        assertEquals("MOBI Fixture", result.title)
++        assertEquals("Test Author", result.author)
++        assertEquals("<h1>Chapter One</h1><p>Hello MOBI &amp; EPUB.</p>", result.text)
++        file.delete()
++    }
++
++    @Test
++    fun decompressesPalmDocLiteralAndBackReferenceTokens() {
++        // 'a' followed by a distance-1, length-3 back-reference expands to "aaaa".
++        val file = tempMobi(
++            compression = 2,
++            text = "aaaa",
++            compressedTextRecords = listOf(byteArrayOf('a'.code.toByte(), 0x80.toByte(), 0x08)),
++        )
++        val result = reader.read(file)
++        assertEquals("aaaa", result.text)
++        file.delete()
++    }
++
++    @Test
++    fun convertsMobiHtmlIntoExistingNovelReaderBlocks() {
++        val file = tempMobi(
++            compression = 1,
++            text = "<h1>Chapter 1: Start</h1><p>Hello &amp; welcome.</p><p>Second paragraph.</p>",
++        )
++        val root = Files.createTempDirectory("copycopy-mobi-parser").toFile()
++        try {
++            val parser = LocalBookParser(LocalBookContentStore(File(root, "library")))
++            val book = LocalBookEntity(
++                bookId = "mobi-book",
++                title = "",
++                author = "",
++                format = "MOBI",
++                originalFileName = file.name,
++                storageRelativePath = "library/mobi-book/original/source.mobi",
++                coverRelativePath = "",
++                fileSizeBytes = file.length(),
++                sha256 = "0".repeat(64),
++                parseStatus = "PARSING",
++                parserVersion = 1,
++                importedAt = 1L,
++                updatedAt = 1L,
++                lastOpenedAt = 0L,
++            )
++            val result = parser.parse(book, file)
++            val content = (result.chapters.single().payload as ParsedNovelPayload).content
++            assertEquals("MOBI Test", result.title)
++            assertTrue(content.blocks.any { it is com.purecopy.reader.domain.model.NovelBlock.Paragraph && it.text == "Hello & welcome." })
++            assertTrue(content.blocks.any { it is com.purecopy.reader.domain.model.NovelBlock.Paragraph && it.text == "Second paragraph." })
++        } finally {
++            root.deleteRecursively()
++            file.delete()
++        }
++    }
++
++    @Test
++    fun rejectsEncryptedMobiInsteadOfAttemptingToOpenIt() {
++        val file = tempMobi(compression = 1, text = "plain text", encryption = 1)
++        val error = runCatching { reader.read(file) }.exceptionOrNull()
++        assertTrue(error is UnsupportedOperationException)
++        file.delete()
++    }
++
++    @Test
++    fun rejectsHuffCdicCompressionExplicitly() {
++        val file = tempMobi(compression = 0x4448, text = "text")
++        val error = runCatching { reader.read(file) }.exceptionOrNull()
++        assertTrue(error is UnsupportedOperationException)
++        file.delete()
++    }
++
++    @Test
++    fun rejectsKf8VersionAndOutOfBoundsRecordOffsets() {
++        val kf8 = tempMobi(compression = 1, text = "text", mobiVersion = 8)
++        assertTrue(runCatching { reader.read(kf8) }.exceptionOrNull() is UnsupportedOperationException)
++        kf8.delete()
++
++        val malformed = tempMobi(compression = 1, text = "text", corruptSecondOffset = true)
++        assertTrue(runCatching { reader.read(malformed) }.isFailure)
++        malformed.delete()
++    }
++
++    private fun tempMobi(
++        compression: Int,
++        text: String,
++        author: String = "",
++        metadataTitle: String = "",
++        encryption: Int = 0,
++        mobiVersion: Int = 6,
++        compressedTextRecords: List<ByteArray>? = null,
++        corruptSecondOffset: Boolean = false,
++    ): File {
++        val body = text.toByteArray(Charsets.UTF_8)
++        val textRecords = compressedTextRecords ?: listOf(body)
++        val exthRecords = buildList {
++            if (author.isNotBlank()) add(exthRecord(100, author))
++            if (metadataTitle.isNotBlank()) add(exthRecord(503, metadataTitle))
++        }
++        val exthLength = if (exthRecords.isEmpty()) 0 else 12 + exthRecords.sumOf { it.size }
++        val record0 = ByteArray(16 + 232 + exthLength)
++        putU16(record0, 0, compression)
++        putU32(record0, 4, body.size.toLong())
++        putU16(record0, 8, textRecords.size)
++        putU16(record0, 10, 4096)
++        putU16(record0, 12, encryption)
++        "MOBI".toByteArray(Charsets.US_ASCII).copyInto(record0, 16)
++        putU32(record0, 20, 232)
++        putU32(record0, 28, 65001)
++        putU32(record0, 52, mobiVersion.toLong())
++        if (exthRecords.isNotEmpty()) {
++            val offset = 16 + 232
++            "EXTH".toByteArray(Charsets.US_ASCII).copyInto(record0, offset)
++            putU32(record0, offset + 4, exthLength.toLong())
++            putU32(record0, offset + 8, exthRecords.size.toLong())
++            var cursor = offset + 12
++            exthRecords.forEach { record ->
++                record.copyInto(record0, cursor)
++                cursor += record.size
++            }
++        }
++
++        val allRecords = listOf(record0) + textRecords
++        val recordTableEnd = 78 + allRecords.size * 8
++        val dataStart = ((recordTableEnd + 1) / 2) * 2
++        val offsets = ArrayList<Int>(allRecords.size)
++        var cursor = dataStart
++        allRecords.forEach { bytes ->
++            offsets += cursor
++            cursor += bytes.size
++        }
++        val output = ByteArray(cursor)
++        "MOBI Test".toByteArray(Charsets.ISO_8859_1).copyInto(output, 0)
++        "BOOK".toByteArray(Charsets.US_ASCII).copyInto(output, 60)
++        "MOBI".toByteArray(Charsets.US_ASCII).copyInto(output, 64)
++        putU16(output, 76, allRecords.size)
++        offsets.forEachIndexed { index, offset ->
++            putU32(output, 78 + index * 8, (if (corruptSecondOffset && index == 1) output.size + 10 else offset).toLong())
++            allRecords[index].copyInto(output, offset)
++        }
++        val file = Files.createTempFile("copycopy-mobi-test", ".mobi").toFile()
++        file.writeBytes(output)
++        return file
++    }
++
++    private fun exthRecord(type: Int, value: String): ByteArray {
++        val bytes = value.toByteArray(Charsets.ISO_8859_1)
++        return ByteArray(8 + bytes.size).also { record ->
++            putU32(record, 0, type.toLong())
++            putU32(record, 4, record.size.toLong())
++            bytes.copyInto(record, 8)
++        }
++    }
++
++    private fun putU16(target: ByteArray, offset: Int, value: Int) {
++        target[offset] = (value ushr 8).toByte()
++        target[offset + 1] = value.toByte()
++    }
++
++    private fun putU32(target: ByteArray, offset: Int, value: Long) {
++        target[offset] = (value ushr 24).toByte()
++        target[offset + 1] = (value ushr 16).toByte()
++        target[offset + 2] = (value ushr 8).toByte()
++        target[offset + 3] = value.toByte()
++    }
++}

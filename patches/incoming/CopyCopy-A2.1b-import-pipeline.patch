@@ -1,0 +1,1019 @@
+diff --git a/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt b/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt
+index 7b6d570..323af28 100644
+--- a/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt
++++ b/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt
+@@ -3,6 +3,7 @@ package com.purecopy.reader.core.database
+ import android.content.ContentValues
+ import android.content.Context
+ import android.database.sqlite.SQLiteDatabase
++import android.database.sqlite.SQLiteConstraintException
+ import android.database.sqlite.SQLiteOpenHelper
+ import androidx.room.Room
+ import androidx.test.core.app.ApplicationProvider
+@@ -11,6 +12,7 @@ import org.junit.After
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertNotNull
+ import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
+ import org.junit.Before
+ import org.junit.Test
+ import org.junit.runner.RunWith
+@@ -36,8 +38,8 @@ class LocalLibraryMigrationTest {
+     }
+ 
+     @Test
+-    fun migration2To3PreservesOnlineRowsAndCreatesLocalLibraryTables() = runBlocking {
+-        val migrated = openVersion3Database()
++    fun migration2To4PreservesOnlineRowsAndCreatesLocalLibraryTables() = runBlocking {
++        val migrated = openLatestDatabase()
+ 
+         val onlineHistory = migrated.readingHistoryDao().getOne(
+             sourceId = "copymanga",
+@@ -92,7 +94,7 @@ class LocalLibraryMigrationTest {
+ 
+     @Test
+     fun deletingLocalBookCascadesToItsLocalRowsOnly() = runBlocking {
+-        val migrated = openVersion3Database()
++        val migrated = openLatestDatabase()
+         val book = LocalBookEntity(
+             bookId = "local-book-cascade",
+             title = "Cascade Test",
+@@ -129,14 +131,40 @@ class LocalLibraryMigrationTest {
+         )
+     }
+ 
+-    private fun openVersion3Database(): PureCopyDatabase {
++    @Test
++    fun uniqueHashIndexPreventsConcurrentDuplicateRegistration() = runBlocking {
++        val migrated = openLatestDatabase()
++        fun book(id: String) = LocalBookEntity(
++            bookId = id,
++            title = id,
++            author = "",
++            format = "TXT",
++            originalFileName = "$id.txt",
++            storageRelativePath = "library/$id/original/source.txt",
++            coverRelativePath = "",
++            fileSizeBytes = 5L,
++            sha256 = "same-real-content-hash",
++            parseStatus = "PENDING",
++            parserVersion = 1,
++            importedAt = 100L,
++            updatedAt = 100L,
++            lastOpenedAt = 0L,
++        )
++
++        migrated.localBookDao().upsert(book("hash-first"))
++        val error = runCatching { migrated.localBookDao().upsert(book("hash-second")) }
++            .exceptionOrNull()
++        assertTrue("duplicate content hash must be rejected by SQLite", error is SQLiteConstraintException)
++    }
++
++    private fun openLatestDatabase(): PureCopyDatabase {
+         if (database == null) {
+             database = Room.databaseBuilder(
+                 context,
+                 PureCopyDatabase::class.java,
+                 databaseName,
+             )
+-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
++                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                 .allowMainThreadQueries()
+                 .build()
+         }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index ce293c9..3a487d4 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -5,6 +5,8 @@
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+ 
+     <application
+         android:name=".PureCopyApp"
+@@ -30,6 +32,11 @@
+             </intent-filter>
+         </activity>
+ 
++        <service
++            android:name="androidx.work.impl.foreground.SystemForegroundService"
++            android:foregroundServiceType="dataSync"
++            tools:node="merge" />
++
+         <provider
+             android:name="androidx.startup.InitializationProvider"
+             android:authorities="${applicationId}.androidx-startup"
+diff --git a/app/src/main/java/com/purecopy/reader/PureCopyApp.kt b/app/src/main/java/com/purecopy/reader/PureCopyApp.kt
+index 54c9689..686bb49 100644
+--- a/app/src/main/java/com/purecopy/reader/PureCopyApp.kt
++++ b/app/src/main/java/com/purecopy/reader/PureCopyApp.kt
+@@ -12,7 +12,12 @@ import coil3.memory.MemoryCache
+ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+ import coil3.request.crossfade
+ import com.purecopy.reader.core.network.NetworkClientManager
++import com.purecopy.reader.data.repository.local.LocalBookImportRecovery
+ import dagger.hilt.android.HiltAndroidApp
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
+ import javax.inject.Inject
+ 
+ @HiltAndroidApp
+@@ -24,6 +29,16 @@ class PureCopyApp : Application(), Configuration.Provider, SingletonImageLoader.
+     @Inject
+     lateinit var networkClientManager: NetworkClientManager
+ 
++    @Inject
++    lateinit var localBookImportRecovery: LocalBookImportRecovery
++
++    override fun onCreate() {
++        super.onCreate()
++        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
++            runCatching { localBookImportRecovery.recover() }
++        }
++    }
++
+     override val workManagerConfiguration: Configuration
+         get() = Configuration.Builder()
+             .setWorkerFactory(workerFactory)
+diff --git a/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryDaos.kt b/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryDaos.kt
+index 4ad6655..4aa16a1 100644
+--- a/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryDaos.kt
++++ b/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryDaos.kt
+@@ -80,7 +80,10 @@ interface LocalImportJobDao {
+     @Query("SELECT * FROM local_import_jobs WHERE status IN ('QUEUED', 'COPYING', 'PARSING') ORDER BY createdAt ASC")
+     suspend fun getRecoverableJobs(): List<LocalImportJobEntity>
+ 
+-    @Insert(onConflict = OnConflictStrategy.REPLACE)
++    @Query("SELECT * FROM local_import_jobs WHERE sourceUri != ''")
++    suspend fun getJobsWithRetainedSource(): List<LocalImportJobEntity>
++
++    @Upsert
+     suspend fun upsert(job: LocalImportJobEntity)
+ 
+     @Query("UPDATE local_import_jobs SET sourceUri = :sourceUri, status = :status, stage = :stage, bytesCopied = :bytesCopied, totalBytes = :totalBytes, errorCode = :errorCode, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE jobId = :jobId")
+@@ -96,6 +99,12 @@ interface LocalImportJobDao {
+         updatedAt: Long,
+     )
+ 
++    @Query("UPDATE local_import_jobs SET bookId = :bookId WHERE jobId = :jobId")
++    suspend fun updateBookReference(jobId: String, bookId: String)
++
++    @Query("UPDATE local_import_jobs SET sourceUri = '', updatedAt = :updatedAt WHERE jobId = :jobId")
++    suspend fun clearSourceUri(jobId: String, updatedAt: Long)
++
+     @Query("DELETE FROM local_import_jobs WHERE bookId = :bookId")
+     suspend fun deleteForBook(bookId: String)
+ }
+diff --git a/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryEntities.kt b/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryEntities.kt
+index d36f40f..0e3f0a9 100644
+--- a/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryEntities.kt
++++ b/app/src/main/java/com/purecopy/reader/core/database/LocalLibraryEntities.kt
+@@ -8,7 +8,7 @@ import androidx.room.PrimaryKey
+ /** Metadata for one imported local book. File contents stay outside Room. */
+ @Entity(
+     tableName = "local_books",
+-    indices = [Index(value = ["sha256"])],
++    indices = [Index(value = ["sha256"], unique = true)],
+ )
+ data class LocalBookEntity(
+     @PrimaryKey val bookId: String,
+diff --git a/app/src/main/java/com/purecopy/reader/core/database/PureCopyDatabase.kt b/app/src/main/java/com/purecopy/reader/core/database/PureCopyDatabase.kt
+index 636d774..3751749 100644
+--- a/app/src/main/java/com/purecopy/reader/core/database/PureCopyDatabase.kt
++++ b/app/src/main/java/com/purecopy/reader/core/database/PureCopyDatabase.kt
+@@ -109,6 +109,29 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
+     }
+ }
+ 
++/** Makes content hashes unique while preserving any legacy duplicate rows. */
++val MIGRATION_3_4 = object : Migration(3, 4) {
++    override fun migrate(db: SupportSQLiteDatabase) {
++        // Pending/empty and pre-existing duplicate values are not verified content hashes.
++        db.execSQL(
++            """UPDATE local_books
++                SET sha256 = 'legacy:' || bookId
++                WHERE trim(sha256) = ''
++                   OR bookId IN (
++                       SELECT bookId FROM local_books
++                       WHERE sha256 IN (
++                           SELECT sha256 FROM local_books GROUP BY sha256 HAVING COUNT(*) > 1
++                       )
++                   )""".trimIndent(),
++        )
++        // v3 already has a non-unique index with this name; it must be recreated as UNIQUE.
++        db.execSQL("DROP INDEX IF EXISTS `index_local_books_sha256`")
++        db.execSQL(
++            "CREATE UNIQUE INDEX `index_local_books_sha256` ON `local_books` (`sha256`)"
++        )
++    }
++}
++
+ @Database(
+     entities = [
+         BookshelfEntity::class,
+@@ -120,7 +143,7 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
+         LocalImportJobEntity::class,
+         LocalReadingProgressEntity::class,
+     ],
+-    version = 3,
++    version = 4,
+     exportSchema = false,
+ )
+ abstract class PureCopyDatabase : RoomDatabase() {
+diff --git a/app/src/main/java/com/purecopy/reader/core/di/AppModule.kt b/app/src/main/java/com/purecopy/reader/core/di/AppModule.kt
+index 6bf47c2..675bb89 100644
+--- a/app/src/main/java/com/purecopy/reader/core/di/AppModule.kt
++++ b/app/src/main/java/com/purecopy/reader/core/di/AppModule.kt
+@@ -11,6 +11,7 @@ import com.purecopy.reader.core.database.LocalImportJobDao
+ import com.purecopy.reader.core.database.LocalReadingProgressDao
+ import com.purecopy.reader.core.database.MIGRATION_1_2
+ import com.purecopy.reader.core.database.MIGRATION_2_3
++import com.purecopy.reader.core.database.MIGRATION_3_4
+ import com.purecopy.reader.core.database.PureCopyDatabase
+ import com.purecopy.reader.core.database.ReadingHistoryDao
+ import com.purecopy.reader.domain.source.ContentSource
+@@ -35,7 +36,7 @@ object DatabaseModule {
+             PureCopyDatabase::class.java,
+             "purecopy.db",
+         )
+-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
++            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+             .build()
+     }
+ 
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileStore.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileStore.kt
+index 624b49d..72dea65 100644
+--- a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileStore.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookFileStore.kt
+@@ -138,6 +138,59 @@ class LocalBookFileStore(
+         }
+     }
+ 
++    /**
++     * Recovers a file that was atomically published immediately before the process stopped.
++     * The file is re-hashed instead of trusting an old Room row or its stored size.
++     */
++    suspend fun inspectExistingOriginal(
++        bookId: String,
++        originalFileName: String,
++        format: LocalBookFormat,
++    ): StoredLocalFile? = withContext(Dispatchers.IO) {
++        require(BOOK_ID_REGEX.matches(bookId)) { "bookId must be an app-generated safe identifier" }
++        val root = libraryRoot.canonicalFile
++        val bookDirectory = File(root, bookId).canonicalFile
++        ensureInside(root, bookDirectory)
++        val originalDirectory = File(bookDirectory, ORIGINAL_DIRECTORY).canonicalFile
++        ensureInside(bookDirectory, originalDirectory)
++        val finalFile = File(originalDirectory, "source.${format.canonicalExtension}").canonicalFile
++        ensureInside(originalDirectory, finalFile)
++        if (!finalFile.isFile || finalFile.length() <= 0L) return@withContext null
++
++        val digest = MessageDigest.getInstance(SHA_256_ALGORITHM)
++        var size = 0L
++        finalFile.inputStream().buffered().use { input ->
++            val buffer = ByteArray(DEFAULT_BUFFER_SIZE_BYTES)
++            while (true) {
++                currentCoroutineContext().ensureActive()
++                val count = input.read(buffer)
++                if (count < 0) break
++                if (count == 0) continue
++                digest.update(buffer, 0, count)
++                size += count.toLong()
++            }
++        }
++        if (size <= 0L) return@withContext null
++        StoredLocalFile(
++            bookId = bookId,
++            originalFileName = LocalBookFileName.safeDisplayName(originalFileName),
++            format = format,
++            relativePath = "$LIBRARY_DIRECTORY/$bookId/$ORIGINAL_DIRECTORY/${finalFile.name}",
++            sizeBytes = size,
++            sha256 = digest.digest().toHexString(),
++        )
++    }
++
++    /** Removes only a validated app-generated book directory beneath [libraryRoot]. */
++    suspend fun deleteBookDirectory(bookId: String): Boolean = withContext(Dispatchers.IO) {
++        require(BOOK_ID_REGEX.matches(bookId)) { "bookId must be an app-generated safe identifier" }
++        val root = libraryRoot.canonicalFile
++        val bookDirectory = File(root, bookId).canonicalFile
++        ensureInside(root, bookDirectory)
++        if (!bookDirectory.exists()) return@withContext true
++        bookDirectory.deleteRecursively()
++    }
++
+     private fun publishAtomically(temporaryFile: File, finalFile: File) {
+         if (finalFile.exists()) throw LocalBookFileAlreadyExistsException()
+         try {
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt
+new file mode 100644
+index 0000000..d2e2a0c
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportManager.kt
+@@ -0,0 +1,231 @@
++package com.purecopy.reader.data.repository.local
++
++import android.content.Context
++import android.content.Intent
++import android.database.Cursor
++import android.net.Uri
++import android.provider.OpenableColumns
++import androidx.room.withTransaction
++import androidx.work.BackoffPolicy
++import androidx.work.Data
++import androidx.work.ExistingWorkPolicy
++import androidx.work.OneTimeWorkRequestBuilder
++import androidx.work.WorkManager
++import com.purecopy.reader.core.database.LocalBookEntity
++import com.purecopy.reader.core.database.LocalImportJobEntity
++import com.purecopy.reader.core.database.PureCopyDatabase
++import dagger.hilt.android.qualifiers.ApplicationContext
++import java.util.UUID
++import java.util.concurrent.TimeUnit
++import javax.inject.Inject
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import javax.inject.Singleton
++
++/** Coordinates SAF grants, Room registration, and durable unique WorkManager scheduling. */
++@Singleton
++class LocalBookImportManager @Inject constructor(
++    @ApplicationContext private val context: Context,
++    private val database: PureCopyDatabase,
++    private val fileStore: LocalBookFileStore,
++) {
++    private val resolver get() = context.contentResolver
++    private val workManager by lazy { WorkManager.getInstance(context) }
++
++    /**
++     * Enqueue a URI returned by ACTION_OPEN_DOCUMENT / ActivityResultContracts.OpenDocument.
++     * The caller must pass the selected content URI, not a filesystem path.
++     */
++    suspend fun enqueue(uri: Uri): LocalBookImportRequest {
++        if (uri.scheme != "content") {
++            throw LocalBookImportException("INVALID_URI", "请选择设备或云端文件提供器中的文档")
++        }
++
++        val metadata = withContext(Dispatchers.IO) { queryMetadata(uri) }
++        val mimeType = withContext(Dispatchers.IO) { resolver.getType(uri) }
++        val format = LocalBookFormat.detect(metadata.displayName, mimeType)
++            ?: throw LocalBookImportException(
++                "UNSUPPORTED_FORMAT",
++                "暂不支持该文件格式：${metadata.displayName}",
++            )
++
++        // ACTION_OPEN_DOCUMENT grants temporary read access plus persistable access.
++        withContext(Dispatchers.IO) {
++            try {
++                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
++            } catch (error: SecurityException) {
++                throw LocalBookImportException(
++                    "PERSISTABLE_PERMISSION_DENIED",
++                    "文件提供器未授予可恢复的读取权限，请重新选择文件",
++                    error,
++                )
++            }
++        }
++
++        var jobPersisted = false
++        try {
++            withContext(Dispatchers.IO) {
++                resolver.openInputStream(uri)?.use { /* Verify that the provider can open it now. */ }
++                    ?: throw LocalBookImportException("SOURCE_UNAVAILABLE", "无法打开所选文件")
++            }
++
++            val now = System.currentTimeMillis()
++            val bookId = UUID.randomUUID().toString()
++            val jobId = UUID.randomUUID().toString()
++            val safeName = LocalBookFileName.safeDisplayName(metadata.displayName)
++            val expectedBytes = metadata.sizeBytes.coerceAtLeast(0L)
++            val relativePath = "library/$bookId/original/source.${format.canonicalExtension}"
++
++            val book = LocalBookEntity(
++                bookId = bookId,
++                title = LocalBookFileName.suggestedTitle(safeName),
++                author = "",
++                format = format.name,
++                originalFileName = safeName,
++                storageRelativePath = relativePath,
++                coverRelativePath = "",
++                fileSizeBytes = 0L,
++                sha256 = LocalBookImportState.pendingHash(bookId),
++                parseStatus = LocalBookImportState.PARSE_PENDING,
++                parserVersion = 1,
++                importedAt = now,
++                updatedAt = now,
++                lastOpenedAt = 0L,
++            )
++            val job = LocalImportJobEntity(
++                jobId = jobId,
++                bookId = bookId,
++                sourceDisplayName = safeName,
++                sourceUri = uri.toString(),
++                status = LocalBookImportState.JOB_QUEUED,
++                stage = LocalBookImportState.STAGE_QUEUED,
++                bytesCopied = 0L,
++                totalBytes = expectedBytes,
++                errorCode = "",
++                errorMessage = "",
++                createdAt = now,
++                updatedAt = now,
++            )
++
++            database.withTransaction {
++                // The parent row must exist before the job because Room enforces its FK.
++                database.localBookDao().upsert(book)
++                database.localImportJobDao().upsert(job)
++            }
++            jobPersisted = true
++            enqueueUnique(jobId)
++            return LocalBookImportRequest(jobId, bookId, safeName, format)
++        } catch (error: Throwable) {
++            // Once Room contains the URI, retain the grant for startup recovery.
++            if (!jobPersisted) releaseReadPermission(uri)
++            throw error
++        }
++    }
++
++    /** Reschedules durable unfinished jobs and releases grants left by a process-death window. */
++    suspend fun recoverPendingJobs() {
++        val jobDao = database.localImportJobDao()
++        for (job in jobDao.getRecoverableJobs()) {
++            // Parsing is resumed by the parser worker added in A2.2, not by this copy worker.
++            if (job.status == LocalBookImportState.JOB_PARSING) continue
++            val uri = runCatching { Uri.parse(job.sourceUri) }.getOrNull()
++            val book = database.localBookDao().getById(job.bookId)
++            val format = book?.format?.let { runCatching { LocalBookFormat.valueOf(it) }.getOrNull() }
++            val alreadyCopied = if (format != null && book != null) {
++                runCatching {
++                    fileStore.inspectExistingOriginal(book.bookId, job.sourceDisplayName, format)
++                }.getOrNull() != null
++            } else false
++            if (!alreadyCopied && (uri == null || !hasPersistedReadPermission(uri))) {
++                val now = System.currentTimeMillis()
++                jobDao.updateProgress(
++                    jobId = job.jobId,
++                    sourceUri = "",
++                    status = LocalBookImportState.JOB_FAILED,
++                    stage = LocalBookImportState.STAGE_FAILED,
++                    bytesCopied = job.bytesCopied,
++                    totalBytes = job.totalBytes,
++                    errorCode = "SOURCE_PERMISSION_REVOKED",
++                    errorMessage = "原文件读取权限已失效，请重新导入",
++                    updatedAt = now,
++                )
++                database.localBookDao().updateParseStatus(
++                    job.bookId,
++                    LocalBookImportState.PARSE_FAILED,
++                    now,
++                )
++                if (uri != null) releaseReadPermission(uri)
++            } else {
++                enqueueUnique(job.jobId)
++            }
++        }
++
++        // Clean up any terminal record left by an interrupted/older worker implementation.
++        for (job in jobDao.getJobsWithRetainedSource()) {
++            if (job.status !in setOf(
++                    LocalBookImportState.JOB_QUEUED,
++                    LocalBookImportState.JOB_COPYING,
++                )
++            ) {
++                runCatching { Uri.parse(job.sourceUri) }.getOrNull()?.let(::releaseReadPermission)
++                jobDao.clearSourceUri(job.jobId, System.currentTimeMillis())
++            }
++        }
++    }
++
++    fun enqueueUnique(jobId: String) {
++        val request = OneTimeWorkRequestBuilder<LocalBookImportWorker>()
++            .setInputData(Data.Builder().putString(LocalBookImportWorker.KEY_JOB_ID, jobId).build())
++            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15L, TimeUnit.SECONDS)
++            .addTag(LocalBookImportState.uniqueWorkName(jobId))
++            .build()
++        workManager.enqueueUniqueWork(
++            LocalBookImportState.uniqueWorkName(jobId),
++            ExistingWorkPolicy.KEEP,
++            request,
++        )
++    }
++
++    private fun queryMetadata(uri: Uri): SourceMetadata {
++        var name: String? = null
++        var size = 0L
++        val cursor: Cursor? = resolver.query(
++            uri,
++            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
++            null,
++            null,
++            null,
++        )
++        cursor?.use {
++            if (it.moveToFirst()) {
++                val nameIndex = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
++                val sizeIndex = it.getColumnIndex(OpenableColumns.SIZE)
++                if (nameIndex >= 0 && !it.isNull(nameIndex)) name = it.getString(nameIndex)
++                if (sizeIndex >= 0 && !it.isNull(sizeIndex)) size = it.getLong(sizeIndex)
++            }
++        }
++        val fallback = uri.lastPathSegment?.substringAfterLast('/')
++        return SourceMetadata(
++            displayName = LocalBookFileName.safeDisplayName(name ?: fallback),
++            sizeBytes = size.coerceAtLeast(0L),
++        )
++    }
++
++    internal fun hasPersistedReadPermission(uri: Uri): Boolean =
++        resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
++
++    internal fun releaseReadPermission(uri: Uri) {
++        runCatching {
++            resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
++        }
++    }
++
++    private data class SourceMetadata(val displayName: String, val sizeBytes: Long)
++}
++
++@Singleton
++class LocalBookImportRecovery @Inject constructor(
++    private val manager: LocalBookImportManager,
++) {
++    suspend fun recover() = manager.recoverPendingJobs()
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportModule.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportModule.kt
+new file mode 100644
+index 0000000..73e177b
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportModule.kt
+@@ -0,0 +1,20 @@
++package com.purecopy.reader.data.repository.local
++
++import android.content.Context
++import dagger.Module
++import dagger.Provides
++import dagger.hilt.InstallIn
++import dagger.hilt.android.qualifiers.ApplicationContext
++import dagger.hilt.components.SingletonComponent
++import java.io.File
++import javax.inject.Singleton
++
++@Module
++@InstallIn(SingletonComponent::class)
++object LocalBookImportModule {
++    @Provides
++    @Singleton
++    fun provideLocalBookFileStore(
++        @ApplicationContext context: Context,
++    ): LocalBookFileStore = LocalBookFileStore(File(context.filesDir, "library"))
++}
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportState.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportState.kt
+new file mode 100644
+index 0000000..a4c7ee0
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportState.kt
+@@ -0,0 +1,39 @@
++package com.purecopy.reader.data.repository.local
++
++/** Stable values persisted in Room and WorkManager. */
++object LocalBookImportState {
++    const val JOB_QUEUED = "QUEUED"
++    const val JOB_COPYING = "COPYING"
++    const val JOB_PARSING = "PARSING"
++    const val JOB_COMPLETED = "COMPLETED"
++    const val JOB_FAILED = "FAILED"
++    const val JOB_CANCELLED = "CANCELLED"
++
++    const val STAGE_QUEUED = "QUEUED"
++    const val STAGE_COPYING = "COPYING"
++    const val STAGE_IMPORTED = "IMPORTED"
++    const val STAGE_FAILED = "FAILED"
++
++    const val PARSE_PENDING = "PENDING"
++    const val PARSE_PARSING = "PARSING"
++    const val PARSE_READY = "READY"
++    const val PARSE_FAILED = "FAILED"
++
++    fun pendingHash(bookId: String): String = "pending:$bookId"
++
++    fun uniqueWorkName(jobId: String): String = "local-book-import:$jobId"
++}
++
++class LocalBookImportException(
++    val code: String,
++    message: String,
++    cause: Throwable? = null,
++) : IllegalStateException(message, cause)
++
++/** Returned after a URI has been accepted, persisted, and queued. */
++data class LocalBookImportRequest(
++    val jobId: String,
++    val bookId: String,
++    val displayName: String,
++    val format: LocalBookFormat,
++)
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportWorker.kt b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportWorker.kt
+new file mode 100644
+index 0000000..0e79abc
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/data/repository/local/LocalBookImportWorker.kt
+@@ -0,0 +1,310 @@
++package com.purecopy.reader.data.repository.local
++
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.content.Context
++import android.content.pm.ServiceInfo
++import android.net.Uri
++import android.os.Build
++import androidx.core.app.NotificationCompat
++import androidx.hilt.work.HiltWorker
++import androidx.room.withTransaction
++import androidx.work.CoroutineWorker
++import androidx.work.ForegroundInfo
++import androidx.work.WorkerParameters
++import androidx.work.workDataOf
++import com.purecopy.reader.core.database.LocalImportJobEntity
++import com.purecopy.reader.core.database.PureCopyDatabase
++import dagger.assisted.Assisted
++import dagger.assisted.AssistedInject
++import java.io.IOException
++import java.util.concurrent.CancellationException
++
++/** Copies one SAF document to private storage. Parsing is deliberately a separate pipeline stage. */
++@HiltWorker
++class LocalBookImportWorker @AssistedInject constructor(
++    @Assisted appContext: Context,
++    @Assisted workerParameters: WorkerParameters,
++    private val database: PureCopyDatabase,
++    private val fileStore: LocalBookFileStore,
++    private val importManager: LocalBookImportManager,
++) : CoroutineWorker(appContext, workerParameters) {
++
++    override suspend fun doWork(): Result {
++        val jobId = inputData.getString(KEY_JOB_ID) ?: return Result.failure()
++        val jobDao = database.localImportJobDao()
++        val bookDao = database.localBookDao()
++        val job = jobDao.getById(jobId) ?: return Result.success()
++
++        if (job.status == LocalBookImportState.JOB_COMPLETED) return Result.success()
++        if (job.status == LocalBookImportState.JOB_FAILED ||
++            job.status == LocalBookImportState.JOB_CANCELLED
++        ) return Result.failure()
++
++        val book = bookDao.getById(job.bookId) ?: run {
++            releaseJobSource(job)
++            markFailed(job, "BOOK_ROW_MISSING", "导入记录不完整，请重新选择文件")
++            return Result.failure()
++        }
++        val format = runCatching { LocalBookFormat.valueOf(book.format) }.getOrNull()
++            ?: run {
++                releaseJobSource(job)
++                markFailed(job, "UNSUPPORTED_FORMAT", "无法识别该文件格式，请重新导入")
++                return Result.failure()
++            }
++        val sourceUri = runCatching { Uri.parse(job.sourceUri) }.getOrNull()
++            ?: run {
++                releaseJobSource(job)
++                markFailed(job, "INVALID_SOURCE_URI", "原文件引用无效，请重新选择文件")
++                return Result.failure()
++            }
++
++        return try {
++            val now = System.currentTimeMillis()
++            jobDao.updateProgress(
++                jobId = job.jobId,
++                sourceUri = job.sourceUri,
++                status = LocalBookImportState.JOB_COPYING,
++                stage = LocalBookImportState.STAGE_COPYING,
++                bytesCopied = job.bytesCopied,
++                totalBytes = job.totalBytes,
++                errorCode = "",
++                errorMessage = "",
++                updatedAt = now,
++            )
++            setForeground(createForegroundInfo(job, 0L, job.totalBytes))
++
++            // Recover an atomically published file if the process died before the Room commit.
++            val existingFile = fileStore.inspectExistingOriginal(
++                bookId = book.bookId,
++                originalFileName = job.sourceDisplayName,
++                format = format,
++            )
++            val stored = existingFile ?: run {
++                if (!importManager.hasPersistedReadPermission(sourceUri)) {
++                    throw LocalBookImportException(
++                        "SOURCE_PERMISSION_REVOKED",
++                        "原文件读取权限已失效，请重新导入",
++                    )
++                }
++                val input = applicationContext.contentResolver.openInputStream(sourceUri)
++                    ?: throw IOException("Selected document provider returned no input stream")
++                fileStore.storeOriginal(
++                    bookId = book.bookId,
++                    originalFileName = job.sourceDisplayName,
++                    format = format,
++                    source = input,
++                    expectedSizeBytes = job.totalBytes.takeIf { it > 0L },
++                    onProgress = { copied, total ->
++                        val progressAt = System.currentTimeMillis()
++                        jobDao.updateProgress(
++                            jobId = job.jobId,
++                            sourceUri = job.sourceUri,
++                            status = LocalBookImportState.JOB_COPYING,
++                            stage = LocalBookImportState.STAGE_COPYING,
++                            bytesCopied = copied,
++                            totalBytes = total,
++                            errorCode = "",
++                            errorMessage = "",
++                            updatedAt = progressAt,
++                        )
++                        setProgress(
++                            workDataOf(
++                                KEY_BYTES_COPIED to copied,
++                                KEY_TOTAL_BYTES to total,
++                            ),
++                        )
++                        setForeground(createForegroundInfo(job, copied, total))
++                    },
++                )
++            }
++
++            // The private copy is now durable. Release the external grant before clearing the
++            // URI from Room, so a process death cannot leave an untracked persisted permission.
++            importManager.releaseReadPermission(sourceUri)
++            var duplicateBookId: String? = null
++            val completedAt = System.currentTimeMillis()
++            database.withTransaction {
++                val duplicate = bookDao.getBySha256(stored.sha256)
++                if (duplicate != null && duplicate.bookId != book.bookId) {
++                    // Re-point the job before deleting the temporary parent row (FK is enforced).
++                    jobDao.updateBookReference(job.jobId, duplicate.bookId)
++                    jobDao.updateProgress(
++                        jobId = job.jobId,
++                        sourceUri = "",
++                        status = LocalBookImportState.JOB_COMPLETED,
++                        stage = LocalBookImportState.STAGE_IMPORTED,
++                        bytesCopied = stored.sizeBytes,
++                        totalBytes = stored.sizeBytes,
++                        errorCode = "",
++                        errorMessage = "",
++                        updatedAt = completedAt,
++                    )
++                    bookDao.deleteById(book.bookId)
++                    duplicateBookId = duplicate.bookId
++                } else {
++                    bookDao.upsert(
++                        book.copy(
++                            originalFileName = stored.originalFileName,
++                            storageRelativePath = stored.relativePath,
++                            fileSizeBytes = stored.sizeBytes,
++                            sha256 = stored.sha256,
++                            parseStatus = LocalBookImportState.PARSE_PENDING,
++                            updatedAt = completedAt,
++                        ),
++                    )
++                    jobDao.updateProgress(
++                        jobId = job.jobId,
++                        sourceUri = "",
++                        status = LocalBookImportState.JOB_COMPLETED,
++                        stage = LocalBookImportState.STAGE_IMPORTED,
++                        bytesCopied = stored.sizeBytes,
++                        totalBytes = stored.sizeBytes,
++                        errorCode = "",
++                        errorMessage = "",
++                        updatedAt = completedAt,
++                    )
++                }
++            }
++
++            if (duplicateBookId != null) {
++                fileStore.deleteBookDirectory(book.bookId)
++            }
++            Result.success(
++                workDataOf(
++                    KEY_BOOK_ID to (duplicateBookId ?: book.bookId),
++                    KEY_DUPLICATE to (duplicateBookId != null),
++                ),
++            )
++        } catch (cancelled: CancellationException) {
++            throw cancelled
++        } catch (error: LocalBookImportException) {
++            importManager.releaseReadPermission(sourceUri)
++            markFailed(job, error.code, error.message ?: "导入失败")
++            runCatching { fileStore.deleteBookDirectory(book.bookId) }
++            Result.failure(workDataOf(KEY_ERROR_CODE to error.code))
++        } catch (error: LocalBookStorageException) {
++            val code = when (error) {
++                is InsufficientLocalStorageException -> "INSUFFICIENT_STORAGE"
++                is EmptyLocalBookException -> "EMPTY_FILE"
++                is LocalBookSizeMismatchException -> "SOURCE_SIZE_CHANGED"
++                is LocalBookFileAlreadyExistsException -> "DESTINATION_CONFLICT"
++                else -> "LOCAL_STORAGE_ERROR"
++            }
++            importManager.releaseReadPermission(sourceUri)
++            markFailed(job, code, error.message ?: "本地存储失败")
++            runCatching { fileStore.deleteBookDirectory(book.bookId) }
++            Result.failure(workDataOf(KEY_ERROR_CODE to code))
++        } catch (error: SecurityException) {
++            importManager.releaseReadPermission(sourceUri)
++            markFailed(job, "SOURCE_PERMISSION_REVOKED", "无法读取原文件，请重新导入")
++            runCatching { fileStore.deleteBookDirectory(book.bookId) }
++            Result.failure(workDataOf(KEY_ERROR_CODE to "SOURCE_PERMISSION_REVOKED"))
++        } catch (error: IOException) {
++            if (runAttemptCount < MAX_RETRY_COUNT) {
++                jobDao.updateProgress(
++                    jobId = job.jobId,
++                    sourceUri = job.sourceUri,
++                    status = LocalBookImportState.JOB_QUEUED,
++                    stage = "WAITING_RETRY",
++                    bytesCopied = 0L,
++                    totalBytes = job.totalBytes,
++                    errorCode = "TEMPORARY_IO_ERROR",
++                    errorMessage = "读取暂时中断，系统将自动重试",
++                    updatedAt = System.currentTimeMillis(),
++                )
++                Result.retry()
++            } else {
++                importManager.releaseReadPermission(sourceUri)
++                markFailed(job, "SOURCE_READ_FAILED", "多次读取失败，请检查文件后重新导入")
++                runCatching { fileStore.deleteBookDirectory(book.bookId) }
++                Result.failure(workDataOf(KEY_ERROR_CODE to "SOURCE_READ_FAILED"))
++            }
++        } catch (error: Exception) {
++            importManager.releaseReadPermission(sourceUri)
++            markFailed(job, "IMPORT_FAILED", "导入失败，请重新选择文件")
++            runCatching { fileStore.deleteBookDirectory(book.bookId) }
++            Result.failure(workDataOf(KEY_ERROR_CODE to "IMPORT_FAILED"))
++        }
++    }
++
++    private fun releaseJobSource(job: LocalImportJobEntity) {
++        runCatching { Uri.parse(job.sourceUri) }.getOrNull()
++            ?.takeIf { it.scheme == "content" }
++            ?.let(importManager::releaseReadPermission)
++    }
++
++    private suspend fun markFailed(job: LocalImportJobEntity, code: String, message: String) {
++        val now = System.currentTimeMillis()
++        runCatching {
++            database.localImportJobDao().updateProgress(
++                jobId = job.jobId,
++                sourceUri = "",
++                status = LocalBookImportState.JOB_FAILED,
++                stage = LocalBookImportState.STAGE_FAILED,
++                bytesCopied = job.bytesCopied,
++                totalBytes = job.totalBytes,
++                errorCode = code,
++                errorMessage = message,
++                updatedAt = now,
++            )
++            database.localBookDao().updateParseStatus(
++                job.bookId,
++                LocalBookImportState.PARSE_FAILED,
++                now,
++            )
++        }
++    }
++
++    private fun createForegroundInfo(
++        job: LocalImportJobEntity,
++        bytesCopied: Long,
++        totalBytes: Long,
++    ): ForegroundInfo {
++        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            manager.createNotificationChannel(
++                NotificationChannel(
++                    NOTIFICATION_CHANNEL_ID,
++                    "本地文件导入",
++                    NotificationManager.IMPORTANCE_LOW,
++                ),
++            )
++        }
++        val determinate = totalBytes > 0L
++        val progress = if (determinate) {
++            ((bytesCopied.coerceAtMost(totalBytes) * 100L) / totalBytes).toInt()
++        } else 0
++        val notification = NotificationCompat.Builder(applicationContext, NOTIFICATION_CHANNEL_ID)
++            .setSmallIcon(android.R.drawable.stat_sys_download)
++            .setContentTitle("正在导入：${job.sourceDisplayName}")
++            .setContentText(if (determinate) "${progress}%" else "正在复制文件")
++            .setProgress(100, progress, !determinate)
++            .setOngoing(true)
++            .setOnlyAlertOnce(true)
++            .build()
++        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            ForegroundInfo(
++                notificationId(job.jobId),
++                notification,
++                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
++            )
++        } else {
++            ForegroundInfo(notificationId(job.jobId), notification)
++        }
++    }
++
++    private fun notificationId(jobId: String): Int =
++        jobId.hashCode().and(Int.MAX_VALUE).coerceAtLeast(1)
++
++    companion object {
++        const val KEY_JOB_ID = "local_book_job_id"
++        const val KEY_BOOK_ID = "local_book_id"
++        const val KEY_BYTES_COPIED = "bytes_copied"
++        const val KEY_TOTAL_BYTES = "total_bytes"
++        const val KEY_DUPLICATE = "duplicate_content"
++        const val KEY_ERROR_CODE = "error_code"
++        private const val MAX_RETRY_COUNT = 3
++        private const val NOTIFICATION_CHANNEL_ID = "local_book_import"
++    }
++}
+diff --git a/app/src/test/java/com/purecopy/reader/LocalBookFileStoreTest.kt b/app/src/test/java/com/purecopy/reader/LocalBookFileStoreTest.kt
+index f28d394..bf3ff0e 100644
+--- a/app/src/test/java/com/purecopy/reader/LocalBookFileStoreTest.kt
++++ b/app/src/test/java/com/purecopy/reader/LocalBookFileStoreTest.kt
+@@ -183,6 +183,53 @@ class LocalBookFileStoreTest {
+         assertFalse(File(temporaryFolder.root, "outside/original/source.txt").exists())
+     }
+ 
++    @Test
++    fun verifiesAnAlreadyPublishedFileForCrashRecovery() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        val payload = "recover me".toByteArray()
++        val store = LocalBookFileStore(root)
++        store.storeOriginal(
++            bookId = "recovery_book",
++            originalFileName = "recovery.txt",
++            format = LocalBookFormat.TXT,
++            source = ByteArrayInputStream(payload),
++        )
++
++        val recovered = store.inspectExistingOriginal(
++            bookId = "recovery_book",
++            originalFileName = "recovery.txt",
++            format = LocalBookFormat.TXT,
++        )
++
++        assertTrue(recovered != null)
++        assertEquals(payload.size.toLong(), recovered?.sizeBytes)
++        assertEquals(sha256(payload), recovered?.sha256)
++        assertEquals("library/recovery_book/original/source.txt", recovered?.relativePath)
++    }
++
++    @Test
++    fun deletesOnlyTheRequestedSafeBookDirectory() = runBlocking {
++        val root = File(temporaryFolder.root, "library")
++        val store = LocalBookFileStore(root)
++        store.storeOriginal(
++            bookId = "delete_book",
++            originalFileName = "delete.txt",
++            format = LocalBookFormat.TXT,
++            source = ByteArrayInputStream("payload".toByteArray()),
++        )
++        store.storeOriginal(
++            bookId = "keep_book",
++            originalFileName = "keep.txt",
++            format = LocalBookFormat.TXT,
++            source = ByteArrayInputStream("keep".toByteArray()),
++        )
++
++        assertTrue(store.deleteBookDirectory("delete_book"))
++        assertFalse(File(root, "delete_book").exists())
++        assertTrue(File(root, "keep_book/original/source.txt").isFile)
++        assertFalse(runCatching { store.deleteBookDirectory("../outside") }.isSuccess)
++    }
++
+     private fun sha256(bytes: ByteArray): String = MessageDigest
+         .getInstance("SHA-256")
+         .digest(bytes)
+diff --git a/app/src/test/java/com/purecopy/reader/LocalBookImportStateTest.kt b/app/src/test/java/com/purecopy/reader/LocalBookImportStateTest.kt
+new file mode 100644
+index 0000000..5a5a233
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/LocalBookImportStateTest.kt
+@@ -0,0 +1,19 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.data.repository.local.LocalBookImportState
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class LocalBookImportStateTest {
++    @Test
++    fun pendingHashesAreUniquePerBookAndCannotBeMistakenForContentHashes() {
++        assertEquals("pending:book-a", LocalBookImportState.pendingHash("book-a"))
++        assertEquals("pending:book-b", LocalBookImportState.pendingHash("book-b"))
++    }
++
++    @Test
++    fun workNamesAreStableAndScopedToOneImportJob() {
++        assertEquals("local-book-import:job-1", LocalBookImportState.uniqueWorkName("job-1"))
++        assertEquals("local-book-import:job-2", LocalBookImportState.uniqueWorkName("job-2"))
++    }
++}
