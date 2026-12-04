@@ -1,3 +1,4 @@
+
 name: Apply reviewed patch
 
 on:
@@ -92,10 +93,11 @@ jobs:
 
           if [ ! -f "$PATCH_FILE" ]; then
             echo "ERROR: Patch file does not exist."
-            echo "Available patch files:"
             find patches/incoming -maxdepth 1 -type f -print
             exit 1
           fi
+
+          SOURCE_FILE="app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt"
 
           echo ""
           echo "===== CHECKED OUT BRANCH ====="
@@ -107,40 +109,125 @@ jobs:
           git status --short
 
           echo ""
-          echo "===== PATCH FILE INFORMATION ====="
+          echo "===== PATCH FILE ====="
           ls -l "$PATCH_FILE"
           wc -l "$PATCH_FILE"
           sha256sum "$PATCH_FILE"
 
           echo ""
-          echo "===== SOURCE FILE INFORMATION ====="
-          SOURCE_FILE="app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt"
-
-          if [ ! -f "$SOURCE_FILE" ]; then
-            echo "ERROR: Source file does not exist."
-            exit 1
-          fi
-
+          echo "===== SOURCE FILE ====="
           sha256sum "$SOURCE_FILE"
-
-          echo ""
-          echo "===== SOURCE LINES 168-194 ====="
           nl -ba "$SOURCE_FILE" | sed -n '168,194p'
 
           echo ""
-          echo "===== PATCH HUNK AROUND onCharOffsetChanged ====="
-          grep -n -A45 -B5 'onCharOffsetChanged' "$PATCH_FILE" || true
-
-          echo ""
-          echo "===== PATCH FILE VALIDATION ====="
+          echo "===== PATCH STAT ====="
           git apply --stat "$PATCH_FILE"
           git apply --numstat "$PATCH_FILE"
+
+          echo ""
+          echo "===== ISOLATED HUNK DIAGNOSTICS ====="
+
+          python3 - "$PATCH_FILE" "$SOURCE_FILE" <<'PY'
+          from pathlib import Path
+          import sys
+
+          patch_path = Path(sys.argv[1])
+          source_path = Path(sys.argv[2])
+
+          lines = patch_path.read_text(encoding="utf-8").splitlines()
+          source = source_path.read_text(encoding="utf-8").splitlines()
+
+          hunk_start = next(
+              i for i, line in enumerate(lines)
+              if line.startswith("@@ -177,7 +189,38")
+          )
+
+          diff_start = max(
+              i for i in range(hunk_start)
+              if lines[i].startswith("diff --git ")
+          )
+
+          hunk_end = next(
+              (
+                  i for i in range(hunk_start + 1, len(lines))
+                  if lines[i].startswith("@@ ")
+                  or lines[i].startswith("diff --git ")
+              ),
+              len(lines),
+          )
+
+          old_lines = [
+              line[1:]
+              for line in lines[hunk_start + 1:hunk_end]
+              if line.startswith(" ") or line.startswith("-")
+          ]
+
+          matches = []
+
+          for i in range(len(source) - len(old_lines) + 1):
+              if source[i:i + len(old_lines)] == old_lines:
+                  matches.append(i + 1)
+
+          print("Expected old lines:", len(old_lines))
+          print("Exact matching source positions:", matches)
+
+          if not matches:
+              print("NO EXACT MATCH")
+              for i, expected in enumerate(old_lines):
+                  source_index = 176 + i
+                  actual = (
+                      source[source_index]
+                      if source_index < len(source)
+                      else "<EOF>"
+                  )
+                  if expected != actual:
+                      print("First mismatch at source line", 177 + i)
+                      print("Expected:", repr(expected))
+                      print("Actual:  ", repr(actual))
+                      break
+          else:
+              print("EXACT MATCH CONFIRMED")
+
+          isolated = [
+              lines[diff_start],
+              "--- a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt",
+              "+++ b/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt",
+          ] + lines[hunk_start:hunk_end]
+
+          Path("/tmp/isolated-novel-hunk.patch").write_text(
+              "\n".join(isolated) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          echo ""
+          echo "===== TEST ISOLATED HUNK ====="
+
+          if git apply --check --verbose /tmp/isolated-novel-hunk.patch; then
+            echo "ISOLATED_HUNK=PASS"
+          else
+            echo "ISOLATED_HUNK=FAIL"
+          fi
+
+          echo ""
+          echo "===== TEST WHITESPACE TOLERANCE ====="
+
+          if git apply --check --ignore-space-change "$PATCH_FILE"; then
+            echo "IGNORE_SPACE_CHANGE=PASS"
+          else
+            echo "IGNORE_SPACE_CHANGE=FAIL"
+          fi
+
+          if git apply --check --ignore-whitespace "$PATCH_FILE"; then
+            echo "IGNORE_WHITESPACE=PASS"
+          else
+            echo "IGNORE_WHITESPACE=FAIL"
+          fi
 
           echo ""
           echo "===== VERBOSE PATCH CHECK ====="
 
           if ! git apply --check --verbose "$PATCH_FILE"; then
-            echo ""
             echo "ERROR: git apply --check failed."
             echo "No source changes have been applied."
             exit 1
@@ -177,8 +264,7 @@ jobs:
               docs/extension/*)
                 ;;
               *)
-                echo "ERROR: Patch attempted to change a disallowed path:"
-                echo "$changed_file"
+                echo "ERROR: Disallowed path: $changed_file"
                 exit 1
                 ;;
             esac
@@ -186,8 +272,7 @@ jobs:
 
           git diff --cached --check
 
-          echo ""
-          echo "===== PATCH APPLIED SUCCESSFULLY ====="
+          echo "PATCH_APPLIED_SUCCESSFULLY=true"
 
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
