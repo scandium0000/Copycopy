@@ -1,0 +1,633 @@
+diff --git a/app/src/main/java/com/purecopy/reader/core/database/Entities.kt b/app/src/main/java/com/purecopy/reader/core/database/Entities.kt
+--- a/app/src/main/java/com/purecopy/reader/core/database/Entities.kt
++++ b/app/src/main/java/com/purecopy/reader/core/database/Entities.kt
+@@ -1,5 +1,6 @@
+ package com.purecopy.reader.core.database
+ 
++import androidx.room.ColumnInfo
+ import androidx.room.Entity
+ import androidx.room.PrimaryKey
+ import kotlinx.serialization.Serializable
+@@ -41,5 +42,9 @@ data class ReadingHistoryEntity(
+     val chapterId: String,
+     val chapterName: String,
+     val position: Int = 0,
++    @ColumnInfo(defaultValue = "0")
++    val anchorBlockIndex: Int = 0,
++    @ColumnInfo(defaultValue = "0")
++    val scrollOffsetPx: Int = 0,
+     val readAt: Long = System.currentTimeMillis(),
+ )
+
+diff --git a/app/src/main/java/com/purecopy/reader/core/database/PureCopyDatabase.kt b/app/src/main/java/com/purecopy/reader/core/database/PureCopyDatabase.kt
+--- a/app/src/main/java/com/purecopy/reader/core/database/PureCopyDatabase.kt
++++ b/app/src/main/java/com/purecopy/reader/core/database/PureCopyDatabase.kt
+@@ -1,6 +1,19 @@
+ package com.purecopy.reader.core.database
+ 
+ import androidx.room.Database
+ import androidx.room.RoomDatabase
++import androidx.room.migration.Migration
++import androidx.sqlite.db.SupportSQLiteDatabase
++
++val MIGRATION_1_2 = object : Migration(1, 2) {
++    override fun migrate(db: SupportSQLiteDatabase) {
++        db.execSQL(
++            "ALTER TABLE reading_history ADD COLUMN anchorBlockIndex INTEGER NOT NULL DEFAULT 0"
++        )
++        db.execSQL(
++            "ALTER TABLE reading_history ADD COLUMN scrollOffsetPx INTEGER NOT NULL DEFAULT 0"
++        )
++    }
++}
+ 
+ @Database(
+@@ -12,7 +25,7 @@ import androidx.room.RoomDatabase
+         ReadingHistoryEntity::class,
+         DownloadTaskEntity::class,
+     ],
+-    version = 1,
++    version = 2,
+     exportSchema = false,
+ )
+ abstract class PureCopyDatabase : RoomDatabase() {
+
+diff --git a/app/src/main/java/com/purecopy/reader/core/di/AppModule.kt b/app/src/main/java/com/purecopy/reader/core/di/AppModule.kt
+--- a/app/src/main/java/com/purecopy/reader/core/di/AppModule.kt
++++ b/app/src/main/java/com/purecopy/reader/core/di/AppModule.kt
+@@ -3,5 +3,6 @@ package com.purecopy.reader.core.di
+ import android.content.Context
+ import androidx.room.Room
++import com.purecopy.reader.core.database.MIGRATION_1_2
+ import com.purecopy.reader.core.database.BookshelfDao
+ import com.purecopy.reader.core.database.DownloadTaskDao
+ import com.purecopy.reader.core.database.PureCopyDatabase
+@@ -27,5 +28,7 @@ object DatabaseModule {
+             context,
+             PureCopyDatabase::class.java,
+             "purecopy.db",
+-        ).fallbackToDestructiveMigration().build()
++        )
++            .addMigrations(MIGRATION_1_2)
++            .build()
+     }
+
+diff --git a/app/src/main/java/com/purecopy/reader/data/repository/LibraryRepository.kt b/app/src/main/java/com/purecopy/reader/data/repository/LibraryRepository.kt
+--- a/app/src/main/java/com/purecopy/reader/data/repository/LibraryRepository.kt
++++ b/app/src/main/java/com/purecopy/reader/data/repository/LibraryRepository.kt
+@@ -93,6 +93,8 @@ class LibraryRepository @Inject constructor(
+         chapterId: String,
+         chapterName: String,
+         position: Int,
++        anchorBlockIndex: Int = 0,
++        scrollOffsetPx: Int = 0,
+     ) {
+         val now = System.currentTimeMillis()
+         historyDao.upsert(
+@@ -107,6 +109,8 @@ class LibraryRepository @Inject constructor(
+                 chapterId = chapterId,
+                 chapterName = chapterName,
+                 position = position,
++                anchorBlockIndex = anchorBlockIndex,
++                scrollOffsetPx = scrollOffsetPx,
+                 readAt = now,
+             )
+         )
+
+diff --git a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt b/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt
+--- a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt
++++ b/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelReaderScreen.kt
+@@ -59,5 +59,6 @@ import androidx.compose.material3.Switch
+ import androidx.compose.material3.Text
+ import androidx.compose.material3.TextButton
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.collectAsState
+@@ -108,4 +109,6 @@ import com.purecopy.reader.domain.model.NovelChapterContent
+ import dagger.hilt.android.lifecycle.HiltViewModel
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.collectLatest
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.SharingStarted
+ import kotlinx.coroutines.flow.StateFlow
+@@ -123,5 +126,7 @@ data class NovelReaderUiState(
+     val isLoading: Boolean = true,
+     val content: NovelChapterContent? = null,
+     val charOffset: Int = 0,
++    val anchorBlockIndex: Int = 0,
++    val scrollOffsetPx: Int = 0,
+     val error: String? = null,
+ )
+@@ -148,8 +153,11 @@ class NovelReaderViewModel @Inject constructor(
+         this.workCover = cover
+         viewModelScope.launch {
+             _uiState.update { it.copy(isLoading = true, error = null) }
+             val history = libraryRepository.getHistoryItem(ContentType.NOVEL, pathWord)
+-            val resumeOffset = if (history?.chapterId == volumeId) history.position else 0
++            val resumeHistory = history?.takeIf { it.chapterId == volumeId }
++            val resumeOffset = resumeHistory?.position ?: 0
++            val resumeBlockIndex = resumeHistory?.anchorBlockIndex ?: 0
++            val resumeScrollOffsetPx = resumeHistory?.scrollOffsetPx ?: 0
+ 
+             runCatching { libraryRepository.loadNovelVolumeOfflineFirst(pathWord, volumeId) }
+                 .onSuccess { vol ->
+@@ -158,8 +166,12 @@ class NovelReaderViewModel @Inject constructor(
+                             isLoading = false,
+                             content = vol,
+                             charOffset = resumeOffset,
++                            anchorBlockIndex = resumeBlockIndex,
++                            scrollOffsetPx = resumeScrollOffsetPx,
+                             error = null,
+                         )
+                     }
+-                    persistProgress(vol, resumeOffset)
++                    persistProgress(
++                        vol, resumeOffset, resumeBlockIndex, resumeScrollOffsetPx
++                    )
+                 }
+@@ -177,9 +189,41 @@ class NovelReaderViewModel @Inject constructor(
+         }
+     }
+ 
+-    fun onCharOffsetChanged(offset: Int) {
++    fun onCharOffsetChanged(offset: Int, anchorBlockIndex: Int? = null) {
+         val vol = _uiState.value.content ?: return
+         val safe = offset.coerceAtLeast(0)
+-        if (_uiState.value.charOffset == safe) return
+-        _uiState.update { it.copy(charOffset = safe) }
+-        persistProgress(vol, safe)
++        val safeBlockIndex = (anchorBlockIndex ?: _uiState.value.anchorBlockIndex).coerceAtLeast(0)
++        if (_uiState.value.charOffset == safe &&
++            _uiState.value.anchorBlockIndex == safeBlockIndex &&
++            _uiState.value.scrollOffsetPx == 0
++        ) return
++        _uiState.update {
++            it.copy(
++                charOffset = safe,
++                anchorBlockIndex = safeBlockIndex,
++                scrollOffsetPx = 0,
++            )
++        }
++        persistProgress(vol, safe, safeBlockIndex, 0)
++    }
++
++    fun onScrollAnchorChanged(blockIndex: Int, charOffset: Int, scrollOffsetPx: Int) {
++        val vol = _uiState.value.content ?: return
++        val safeBlockIndex = blockIndex.coerceAtLeast(0)
++        val safeCharOffset = charOffset.coerceAtLeast(0)
++        val safeScrollOffset = scrollOffsetPx.coerceAtLeast(0)
++        val current = _uiState.value
++        if (current.anchorBlockIndex == safeBlockIndex &&
++            current.charOffset == safeCharOffset &&
++            current.scrollOffsetPx == safeScrollOffset
++        ) return
++
++        _uiState.update {
++            it.copy(
++                anchorBlockIndex = safeBlockIndex,
++                charOffset = safeCharOffset,
++                scrollOffsetPx = safeScrollOffset,
++            )
++        }
++        persistProgress(vol, safeCharOffset, safeBlockIndex, safeScrollOffset)
++    }
+@@ -222,6 +266,11 @@ class NovelReaderViewModel @Inject constructor(
+         }
+     }
+ 
+-    private fun persistProgress(vol: NovelChapterContent, offset: Int) {
++    private fun persistProgress(
++        vol: NovelChapterContent,
++        offset: Int,
++        anchorBlockIndex: Int,
++        scrollOffsetPx: Int,
++    ) {
+         viewModelScope.launch {
+             libraryRepository.recordReadProgress(
+@@ -230,5 +279,7 @@ class NovelReaderViewModel @Inject constructor(
+                 chapterId = vol.volumeId,
+                 chapterName = vol.volumeName,
+                 position = offset,
++                anchorBlockIndex = anchorBlockIndex,
++                scrollOffsetPx = scrollOffsetPx,
+             )
+         }
+@@ -328,6 +379,7 @@ fun NovelReaderScreen(
+ 
+         val pagerState = rememberPagerState(pageCount = { pages.size.coerceAtLeast(1) })
+         val scrollState = rememberLazyListState()
++        var scrollRestoreCompleted by remember(rawContent?.volumeId) { mutableStateOf(false) }
+         var currentPageIdx by remember { mutableIntStateOf(0) }
+ 
+         LaunchedEffect(pages, rawContent?.volumeId, settings.novelPageMode) {
+@@ -339,1 +391,1 @@ fun NovelReaderScreen(
+-        LaunchedEffect(pagerState, pages) {
++        LaunchedEffect(pagerState, pages, settings.novelPageMode) {
+@@ -342,6 +394,72 @@ fun NovelReaderScreen(
+                 .distinctUntilChanged()
+                 .collect { pageIdx ->
+                     currentPageIdx = pageIdx
+-                    pages.getOrNull(pageIdx)?.let { viewModel.onCharOffsetChanged(it.startCharOffset) }
+-                }
+-        }
++                    pages.getOrNull(pageIdx)?.let { page ->
++                        val blockIndex = findNovelBlockIndexForOffset(displayedBlocks, page.startCharOffset)
++                        viewModel.onCharOffsetChanged(page.startCharOffset, blockIndex)
++                    }
++                }
++        }
++
++        LaunchedEffect(rawContent?.volumeId, settings.novelPageMode, displayedBlocks) {
++            if (settings.novelPageMode != NovelPageMode.SCROLL ||
++                rawContent == null || displayedBlocks.isEmpty()
++            ) return@LaunchedEffect
++
++            scrollRestoreCompleted = false
++            val savedBlockIndex = state.anchorBlockIndex.takeIf { index ->
++                index in 0..displayedBlocks.size &&
++                    novelCharOffsetAtBlockIndex(displayedBlocks, index) == state.charOffset
++            }
++            val targetIndex = savedBlockIndex
++                ?: findNovelBlockIndexForOffset(displayedBlocks, state.charOffset)
++            scrollState.scrollToItem(targetIndex, state.scrollOffsetPx.coerceAtLeast(0))
++            scrollRestoreCompleted = true
++        }
++
++        LaunchedEffect(
++            scrollState,
++            rawContent?.volumeId,
++            settings.novelPageMode,
++            scrollRestoreCompleted,
++            displayedBlocks,
++        ) {
++            if (settings.novelPageMode != NovelPageMode.SCROLL ||
++                !scrollRestoreCompleted || rawContent == null || displayedBlocks.isEmpty()
++            ) return@LaunchedEffect
++
++            snapshotFlow {
++                scrollState.firstVisibleItemIndex to scrollState.firstVisibleItemScrollOffset
++            }
++                .distinctUntilChanged()
++                .collectLatest { (visibleIndex, visibleOffsetPx) ->
++                    delay(300)
++                    val safeIndex = visibleIndex.coerceIn(0, displayedBlocks.size)
++                    val safeOffsetPx = if (safeIndex == displayedBlocks.size) 0 else visibleOffsetPx
++                    val charOffset = novelCharOffsetAtBlockIndex(displayedBlocks, safeIndex)
++                    viewModel.onScrollAnchorChanged(safeIndex, charOffset, safeOffsetPx)
++                }
++        }
++
++        DisposableEffect(
++            scrollState,
++            rawContent?.volumeId,
++            settings.novelPageMode,
++            scrollRestoreCompleted,
++            displayedBlocks,
++        ) {
++            onDispose {
++                if (settings.novelPageMode == NovelPageMode.SCROLL &&
++                    scrollRestoreCompleted && rawContent != null && displayedBlocks.isNotEmpty()
++                ) {
++                    val safeIndex = scrollState.firstVisibleItemIndex.coerceIn(0, displayedBlocks.size)
++                    val safeOffsetPx = if (safeIndex == displayedBlocks.size) 0
++                    else scrollState.firstVisibleItemScrollOffset
++                    viewModel.onScrollAnchorChanged(
++                        safeIndex,
++                        novelCharOffsetAtBlockIndex(displayedBlocks, safeIndex),
++                        safeOffsetPx,
++                    )
++                }
++            }
++        }
+@@ -645,7 +763,7 @@ fun NovelReaderScreen(
+                                  is NovelBlock.Illustration -> targetBlock.charOffset
+                                  else -> displayedBlocks.drop(blockIdx)
+                                      .firstNotNullOfOrNull { (it as? NovelBlock.Paragraph)?.charOffset } ?: 0
+                              }
+-                            viewModel.onCharOffsetChanged(offset)
++                            viewModel.onCharOffsetChanged(offset, blockIdx)
+                          },
+                      )
+
+diff --git a/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelScrollAnchor.kt b/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelScrollAnchor.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/purecopy/reader/feature/reader/novel/NovelScrollAnchor.kt
+@@ -0,0 +1,60 @@
++package com.purecopy.reader.feature.reader.novel
++
++import com.purecopy.reader.domain.model.NovelBlock
++
++/** Returns the character offset represented by a block, or null for headings. */
++internal fun novelBlockStartOffset(block: NovelBlock): Int? = when (block) {
++    is NovelBlock.Paragraph -> block.charOffset
++    is NovelBlock.Illustration -> block.charOffset
++    is NovelBlock.Heading -> null
++}
++
++/**
++ * Returns the logical chapter offset represented by a LazyColumn item.
++ * The item immediately after the final content block is the reader's volume footer.
++ */
++internal fun novelCharOffsetAtBlockIndex(blocks: List<NovelBlock>, blockIndex: Int): Int {
++    if (blocks.isEmpty()) return 0
++    if (blockIndex >= blocks.size) return novelChapterEndOffset(blocks)
++
++    val safeIndex = blockIndex.coerceAtLeast(0)
++    novelBlockStartOffset(blocks[safeIndex])?.let { return it }
++
++    for (index in safeIndex - 1 downTo 0) {
++        novelBlockStartOffset(blocks[index])?.let { return it }
++    }
++    for (index in safeIndex + 1 until blocks.size) {
++        novelBlockStartOffset(blocks[index])?.let { return it }
++    }
++    return 0
++}
++
++/**
++ * Maps a saved character offset to the containing block. Returning blocks.size means
++ * the saved position is at the end-of-chapter footer, which is also a LazyColumn item.
++ */
++internal fun findNovelBlockIndexForOffset(blocks: List<NovelBlock>, charOffset: Int): Int {
++    if (blocks.isEmpty()) return 0
++    val endOffset = novelChapterEndOffset(blocks)
++    if (charOffset >= endOffset) return blocks.size
++
++    var candidateIndex = 0
++    var candidateOffset = Int.MIN_VALUE
++    blocks.forEachIndexed { index, block ->
++        val offset = novelBlockStartOffset(block) ?: return@forEachIndexed
++        if (offset <= charOffset && offset >= candidateOffset) {
++            candidateIndex = index
++            candidateOffset = offset
++        }
++    }
++    return candidateIndex
++}
++
++internal fun novelChapterEndOffset(blocks: List<NovelBlock>): Int =
++    blocks.maxOfOrNull { block ->
++        when (block) {
++            is NovelBlock.Paragraph -> block.charOffset + block.text.length
++            is NovelBlock.Illustration -> block.charOffset
++            is NovelBlock.Heading -> 0
++        }
++    } ?: 0
+
+diff --git a/app/src/test/java/com/purecopy/reader/NovelScrollAnchorTest.kt b/app/src/test/java/com/purecopy/reader/NovelScrollAnchorTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/purecopy/reader/NovelScrollAnchorTest.kt
+@@ -0,0 +1,40 @@
++package com.purecopy.reader
++
++import com.purecopy.reader.domain.model.NovelBlock
++import com.purecopy.reader.feature.reader.novel.findNovelBlockIndexForOffset
++import com.purecopy.reader.feature.reader.novel.novelCharOffsetAtBlockIndex
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class NovelScrollAnchorTest {
++
++    @Test
++    fun offsetInsideParagraphMapsToThatParagraph() {
++        val blocks = listOf(
++            NovelBlock.Heading("第一节", 0),
++            NovelBlock.Paragraph("第一段正文", 0),
++            NovelBlock.Paragraph("第二段正文", 6),
++            NovelBlock.Paragraph("第三段正文", 12),
++        )
++
++        assertEquals(2, findNovelBlockIndexForOffset(blocks, 9))
++    }
++
++    @Test
++    fun headingAnchorUsesNearestFollowingTextOffsetWhenAtChapterStart() {
++        val blocks = listOf(
++            NovelBlock.Heading("序章", 0),
++            NovelBlock.Paragraph("正文内容", 0),
++        )
++
++        assertEquals(0, novelCharOffsetAtBlockIndex(blocks, 0))
++    }
++
++    @Test
++    fun endOffsetMapsToTheVolumeFooterItem() {
++        val blocks = listOf(NovelBlock.Paragraph("12345", 10))
++
++        assertEquals(1, findNovelBlockIndexForOffset(blocks, 15))
++        assertEquals(15, novelCharOffsetAtBlockIndex(blocks, 1))
++    }
++}
+
+diff --git a/docs/extension/SCROLL_PROGRESS_FIX.md b/docs/extension/SCROLL_PROGRESS_FIX.md
+new file mode 100644
+--- /dev/null
++++ b/docs/extension/SCROLL_PROGRESS_FIX.md
+@@ -0,0 +1,33 @@
++# Novel scroll progress fix
++
++This change addresses the confirmed issue where the novel reader's vertical scroll mode did not
++persist and restore the last reading location.
++
++## Stored anchor
++
++`reading_history.position` remains the logical character offset. Two fields are added:
++
++- `anchorBlockIndex`: the first visible LazyColumn item, including the volume footer item.
++- `scrollOffsetPx`: the pixel offset within that item.
++
++The character offset is the fallback when the block index no longer corresponds to the saved text.
++The pixel offset is only a secondary hint; it is never used as the sole identity of the location.
++
++## Database migration
++
++Room database version moves from 1 to 2. Migration `1 -> 2` adds the two non-null integer columns
++with a default of zero. Destructive migration fallback is removed so future schema mistakes do not
++silently erase a reader's local history.
++
++## Persistence behavior
++
++- On opening a chapter in scroll mode, restore the saved block and item offset.
++- While scrolling, persist after 300 ms of inactivity.
++- On leaving the screen or switching reader mode, persist the current anchor immediately.
++- Paged mode continues to persist character offsets and resets the scroll-only pixel hint.
++
++## Test coverage
++
++Unit tests cover mapping from a character offset to a content block, heading fallback, and the
++end-of-chapter footer anchor. Device testing is still required for process recreation, rapid
++navigation, font changes and chapter changes.
+
+diff --git a/docs/extension/ARCHITECTURE.md b/docs/extension/ARCHITECTURE.md
+new file mode 100644
+--- /dev/null
++++ b/docs/extension/ARCHITECTURE.md
+@@ -0,0 +1,62 @@
++# CopyCopy Extended — Architecture
++
++## Product direction
++
++This repository is a personal fork of [sui1559/Copycopy](https://github.com/sui1559/Copycopy). The upstream Android app remains the basis for online manga and light-novel reading. This fork adds a local-first library for long-form works, document import, edition management and a shared novel reading engine.
++
++Keep the upstream MIT license and notices. The software license does not grant rights to third-party books, images, content services or APIs.
++
++## Boundaries
++
++- Preserve the existing manga reader and CopyManga online source.
++- Keep online and local persistence separate; do not overload the online `BookshelfEntity` identity.
++- Initially keep extensions in the existing `:app` Gradle module. Split modules only after APIs stabilize.
++- Keep the original application namespace for the first milestones; review application ID changes separately.
++
++## Extension packages
++
++```text
++com.purecopy.reader
++├── core/document          # DOCX / TXT / EPUB readers and parsers
++├── core/storage           # app-private staging and managed local files
++├── core/reader/novel      # shared novel layout, paging and anchor logic
++├── domain/local           # local Book / Edition / Structure / Material models
++├── data/local             # local repositories and DAOs
++└── feature
++    ├── localLibrary       # local works and book details
++    ├── documentImport     # import review and confirmation
++    ├── revision           # edition comparison and merge review
++    └── materials          # outlines, characters and world settings
++```
++
++## Reader model
++
++Online and local sources may adapt to one presentation-level reader document model, while retaining separate repositories and source identities. The reader engine owns typography, scroll, paging, progress anchors and layout validation.
++
++A reading anchor should include book, edition, chapter, block and character offset. Pixel offset is a secondary hint, never the only identity of a reading location. Both scroll and paged modes must restore the closest logical text location.
++
++## Local data model (target)
++
++- `local_books`: stable work identity and metadata.
++- `local_editions`: immutable imported editions and source-file metadata.
++- `local_structure_nodes`: volume / part / act / chapter tree.
++- `local_chapters` and `local_content_blocks`: ordered text and illustration content.
++- `local_reading_anchors` and `local_bookmarks`: reading position and user marks.
++- `local_book_materials`: outlines, character profiles, world settings and notes.
++- `import_sessions`: staging, parser version, review state and recovery metadata.
++- `revision_changes`: chapter- and block-level comparison results.
++
++All schema changes require explicit Room migrations. Never use destructive migrations for user data.
++
++## Import pipeline
++
++```text
++Document Picker -> app-private staging -> parser -> normalized blocks
++ -> structure detection -> review -> explicit confirmation -> transactional persistence
++```
++
++Retain original files and immutable editions. Imports must be cancellable and recoverable, including large files. Local reading and import must work without network access.
++
++## Backup and privacy
++
++Backups should include local metadata, source files, editions, content, materials, bookmarks and reading anchors. Never store account credentials in plain backup JSON. Remote sync must use explicit conflict handling and must not silently overwrite an edition.
+
+diff --git a/docs/extension/ROADMAP.md b/docs/extension/ROADMAP.md
+new file mode 100644
+--- /dev/null
++++ b/docs/extension/ROADMAP.md
+@@ -0,0 +1,56 @@
++# CopyCopy Extended — Roadmap
++
++## Foundation
++
++- [x] Confirm the repository is a fork of `sui1559/Copycopy`.
++- [x] Create `feature/fork-foundation` and add the project start document.
++- [ ] Add a workflow for reviewed patch application and cloud Android verification.
++- [ ] Add regular Android CI for pushes and pull requests.
++
++## Milestone 1 — Reader regression fixes
++
++### NR-001: slide-mode clipping
++
++Observed by the app user during real-device use. Source inspection identified risks in the existing paginator: approximate characters-per-line measurement, page-height assumptions that differ from the rendered content area, and paragraph spacing not fully included in split calculations.
++
++Acceptance criteria:
++
++- Every source text range appears exactly once, in order, across pages.
++- No page renders beyond its actual available content height.
++- Tests cover CJK, Latin, mixed text, punctuation, long paragraphs and custom fonts where available.
++- Font, line-height, margin, viewport and orientation changes preserve the nearest text anchor.
++
++### NR-002: scroll-mode progress restore
++
++Observed by the app user during real-device use. The current scroll-mode `LazyColumn` does not persist its visible location or restore it from reading history.
++
++Acceptance criteria:
++
++- Persist a logical text offset and visible block anchor, plus an intra-item pixel hint.
++- Reopening a chapter restores the same logical location.
++- Backgrounding and process recreation retain committed progress.
++- Switching between scroll and paged modes restores approximately the same text.
++
++## Milestone 2 — Local library
++
++- Add local-work tables without changing online bookshelf keys.
++- Add local-library views and local work details.
++- Retain imported originals in app-private storage.
++- Add DOCX and TXT import, structure preview and confirmation.
++
++## Milestone 3 — Import and edition management
++
++- Add disk-backed staging, cancellation and import recovery.
++- Add EPUB after DOCX/TXT are stable.
++- Detect added, removed and modified chapters.
++- Support manual chapter-level merge while retaining immutable editions.
++
++## Milestone 4 — Materials and backup
++
++- Add outlines, character profiles, world settings and author notes.
++- Add full local-work backup and restore, including content and edition metadata.
++- Add optional WebDAV transport after local backup/restore is reliable.
++
++## Release gate
++
++Do not label a build device-verified unless an APK has actually been installed and exercised on an Android device. Reader changes require unit tests, Android lint and manual checks for manga, novel scroll, novel slide/cover, progress restore and typography changes.
+
+diff --git a/docs/extension/UPSTREAM_SYNC.md b/docs/extension/UPSTREAM_SYNC.md
+new file mode 100644
+--- /dev/null
++++ b/docs/extension/UPSTREAM_SYNC.md
+@@ -0,0 +1,35 @@
++# Upstream Synchronization Policy
++
++Upstream: https://github.com/sui1559/Copycopy  
++Fork: https://github.com/scandium0000/Copycopy  
++
++## Rules
++
++1. Keep the upstream remote named `upstream` and the fork remote named `origin` in local clones.
++2. Fetch upstream regularly, but never force-push or hard-reset our `main` to upstream.
++3. Merge upstream updates into a dedicated sync branch first.
++4. Review conflicts, run CI and inspect reader, database, network and navigation changes.
++5. Merge a sync branch into our `main` only after review.
++6. Keep feature work isolated and merge through pull requests where available.
++7. Prefer extension packages and adapters over broad edits to upstream files.
++
++## Suggested setup (when a local clone is available)
++
++```bash
++git clone https://github.com/scandium0000/Copycopy.git
++cd Copycopy
++git remote add upstream https://github.com/sui1559/Copycopy.git
++git fetch --all --prune
++git remote -v
++```
++
++## Conflict-prone areas
++
++- `feature/main/PureCopyRoot.kt`: navigation and tabs.
++- `feature/reader/novel/*`: reader and pagination.
++- `core/database/*`: Room entities, DAOs and migrations.
++- `core/datastore/*`: settings and defaults.
++- `data/repository/LibraryRepository.kt`: online library operations.
++- `app/build.gradle.kts` and `gradle/libs.versions.toml`: dependencies and build configuration.
++
++Prefer small, reviewable sync commits. Never overwrite local user data or remove the MIT license.
