@@ -109,6 +109,29 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+/** Makes content hashes unique while preserving any legacy duplicate rows. */
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        // Pending/empty and pre-existing duplicate values are not verified content hashes.
+        db.execSQL(
+            """UPDATE local_books
+                SET sha256 = 'legacy:' || bookId
+                WHERE trim(sha256) = ''
+                   OR bookId IN (
+                       SELECT bookId FROM local_books
+                       WHERE sha256 IN (
+                           SELECT sha256 FROM local_books GROUP BY sha256 HAVING COUNT(*) > 1
+                       )
+                   )""".trimIndent(),
+        )
+        // v3 already has a non-unique index with this name; it must be recreated as UNIQUE.
+        db.execSQL("DROP INDEX IF EXISTS `index_local_books_sha256`")
+        db.execSQL(
+            "CREATE UNIQUE INDEX `index_local_books_sha256` ON `local_books` (`sha256`)"
+        )
+    }
+}
+
 @Database(
     entities = [
         BookshelfEntity::class,
@@ -120,7 +143,7 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
         LocalImportJobEntity::class,
         LocalReadingProgressEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class PureCopyDatabase : RoomDatabase() {

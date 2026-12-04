@@ -3,6 +3,7 @@ package com.purecopy.reader.core.database
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteOpenHelper
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -11,6 +12,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,8 +38,8 @@ class LocalLibraryMigrationTest {
     }
 
     @Test
-    fun migration2To3PreservesOnlineRowsAndCreatesLocalLibraryTables() = runBlocking {
-        val migrated = openVersion3Database()
+    fun migration2To4PreservesOnlineRowsAndCreatesLocalLibraryTables() = runBlocking {
+        val migrated = openLatestDatabase()
 
         val onlineHistory = migrated.readingHistoryDao().getOne(
             sourceId = "copymanga",
@@ -92,7 +94,7 @@ class LocalLibraryMigrationTest {
 
     @Test
     fun deletingLocalBookCascadesToItsLocalRowsOnly() = runBlocking {
-        val migrated = openVersion3Database()
+        val migrated = openLatestDatabase()
         val book = LocalBookEntity(
             bookId = "local-book-cascade",
             title = "Cascade Test",
@@ -129,14 +131,100 @@ class LocalLibraryMigrationTest {
         )
     }
 
-    private fun openVersion3Database(): PureCopyDatabase {
+    @Test
+    fun migration3To4RewritesDuplicateAndBlankLegacyHashes() = runBlocking {
+        val version4 = openLatestDatabase()
+        val raw = version4.openHelper.writableDatabase
+        raw.execSQL("DROP INDEX IF EXISTS `index_local_books_sha256`")
+
+        fun insert(bookId: String, hash: String) {
+            raw.execSQL(
+                """INSERT INTO local_books (
+                    bookId, title, author, format, originalFileName, storageRelativePath,
+                    coverRelativePath, fileSizeBytes, sha256, parseStatus, parserVersion,
+                    importedAt, updatedAt, lastOpenedAt
+                ) VALUES (?, ?, '', 'TXT', ?, ?, '', 5, ?, 'READY', 1, 100, 100, 0)""".trimIndent(),
+                arrayOf<Any?>(bookId, bookId, "$bookId.txt", "library/$bookId/original/source.txt", hash),
+            )
+        }
+
+        insert("duplicate-one", "repeated-legacy-hash")
+        insert("duplicate-two", "repeated-legacy-hash")
+        insert("empty-hash", "")
+        insert("valid-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        raw.execSQL("PRAGMA user_version = 3")
+        version4.close()
+        database = null
+
+        val migrated = Room.databaseBuilder(
+            context,
+            PureCopyDatabase::class.java,
+            databaseName,
+        )
+            .addMigrations(MIGRATION_3_4)
+            .allowMainThreadQueries()
+            .build()
+        database = migrated
+
+        assertEquals("legacy:duplicate-one", migrated.localBookDao().getById("duplicate-one")?.sha256)
+        assertEquals("legacy:duplicate-two", migrated.localBookDao().getById("duplicate-two")?.sha256)
+        assertEquals("legacy:empty-hash", migrated.localBookDao().getById("empty-hash")?.sha256)
+        assertEquals(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            migrated.localBookDao().getById("valid-hash")?.sha256,
+        )
+    }
+
+    @Test
+    fun uniqueHashIndexPreventsConcurrentDuplicateRegistration() = runBlocking {
+        val migrated = openLatestDatabase()
+        fun book(id: String) = LocalBookEntity(
+            bookId = id,
+            title = id,
+            author = "",
+            format = "TXT",
+            originalFileName = "$id.txt",
+            storageRelativePath = "library/$id/original/source.txt",
+            coverRelativePath = "",
+            fileSizeBytes = 5L,
+            sha256 = "same-real-content-hash",
+            parseStatus = "PENDING",
+            parserVersion = 1,
+            importedAt = 100L,
+            updatedAt = 100L,
+            lastOpenedAt = 0L,
+        )
+
+        val raw = migrated.openHelper.writableDatabase
+        fun insert(book: LocalBookEntity) {
+            raw.execSQL(
+                """INSERT INTO local_books (
+                    bookId, title, author, format, originalFileName, storageRelativePath,
+                    coverRelativePath, fileSizeBytes, sha256, parseStatus, parserVersion,
+                    importedAt, updatedAt, lastOpenedAt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".trimIndent(),
+                arrayOf<Any?>(
+                    book.bookId, book.title, book.author, book.format, book.originalFileName,
+                    book.storageRelativePath, book.coverRelativePath, book.fileSizeBytes,
+                    book.sha256, book.parseStatus, book.parserVersion, book.importedAt,
+                    book.updatedAt, book.lastOpenedAt,
+                ),
+            )
+        }
+
+        insert(book("hash-first"))
+        val error = runCatching { insert(book("hash-second")) }.exceptionOrNull()
+        assertTrue("duplicate content hash must be rejected by SQLite", error is SQLiteConstraintException)
+    }
+
+    private fun openLatestDatabase(): PureCopyDatabase {
         if (database == null) {
             database = Room.databaseBuilder(
                 context,
                 PureCopyDatabase::class.java,
                 databaseName,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .allowMainThreadQueries()
                 .build()
         }

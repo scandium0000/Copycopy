@@ -32,6 +32,8 @@ import com.purecopy.reader.feature.detail.DetailScreen
 import com.purecopy.reader.feature.download.DownloadScreen
 import com.purecopy.reader.feature.home.HomeScreen
 import com.purecopy.reader.feature.home.HomeSectionMoreScreen
+import com.purecopy.reader.feature.local.LocalLibraryScreen
+import com.purecopy.reader.feature.local.LocalBookReaderScreen
 import com.purecopy.reader.feature.profile.BackupWebDavScreen
 import com.purecopy.reader.feature.profile.NetworkToolboxScreen
 import com.purecopy.reader.feature.profile.ProfileScreen
@@ -66,6 +68,8 @@ import kotlinx.serialization.Serializable
 @Serializable data object DownloadsRoute
 @Serializable data object NetworkToolboxRoute
 @Serializable data object BackupWebDavRoute
+@Serializable data object LocalLibraryRoute
+@Serializable data class LocalBookReaderRoute(val bookId: String)
 
 private data class BottomTab(
     val route: Any,
@@ -159,7 +163,10 @@ fun PureCopyRoot() {
                     RankScreen(onOpenDetail = ::openDetail)
                 }
                 composable<BookshelfRoute> {
-                    BookshelfScreen(onOpenDetail = ::openDetail)
+                    BookshelfScreen(
+                        onOpenDetail = ::openDetail,
+                        onOpenLocalLibrary = { navController.navigate(LocalLibraryRoute) },
+                    )
                 }
                 composable<ProfileRoute> {
                     ProfileScreen(
@@ -212,6 +219,19 @@ fun PureCopyRoot() {
                     DownloadScreen(
                         onBack = { navController.popBackStack() },
                         onOpenReader = ::openReader,
+                    )
+                }
+                composable<LocalLibraryRoute> {
+                    LocalLibraryScreen(
+                        onBack = { navController.popBackStack() },
+                        onOpenBook = { bookId -> navController.navigate(LocalBookReaderRoute(bookId)) },
+                    )
+                }
+                composable<LocalBookReaderRoute> { entry ->
+                    val args = entry.toRoute<LocalBookReaderRoute>()
+                    LocalBookReaderScreen(
+                        bookId = args.bookId,
+                        onBack = { navController.popBackStack() },
                     )
                 }
                 composable<NetworkToolboxRoute> {

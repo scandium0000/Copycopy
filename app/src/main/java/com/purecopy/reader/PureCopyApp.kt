@@ -12,7 +12,12 @@ import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
 import com.purecopy.reader.core.network.NetworkClientManager
+import com.purecopy.reader.data.repository.local.LocalBookImportRecovery
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltAndroidApp
@@ -23,6 +28,18 @@ class PureCopyApp : Application(), Configuration.Provider, SingletonImageLoader.
 
     @Inject
     lateinit var networkClientManager: NetworkClientManager
+
+    @Inject
+    lateinit var localBookImportRecovery: LocalBookImportRecovery
+
+    private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onCreate() {
+        super.onCreate()
+        applicationScope.launch {
+            runCatching { localBookImportRecovery.recover() }
+        }
+    }
 
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()

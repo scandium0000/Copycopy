@@ -12,6 +12,9 @@ interface LocalBookDao {
     @Query("SELECT * FROM local_books ORDER BY lastOpenedAt DESC, importedAt DESC")
     fun observeAll(): Flow<List<LocalBookEntity>>
 
+    @Query("UPDATE local_books SET title = :title, author = :author, updatedAt = :updatedAt WHERE bookId = :bookId")
+    suspend fun updateMetadata(bookId: String, title: String, author: String, updatedAt: Long)
+
     @Query("SELECT * FROM local_books WHERE bookId = :bookId LIMIT 1")
     suspend fun getById(bookId: String): LocalBookEntity?
 
@@ -71,16 +74,25 @@ interface LocalAssetDao {
 
 @Dao
 interface LocalImportJobDao {
+    @Query("SELECT * FROM local_import_jobs ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<LocalImportJobEntity>>
+
     @Query("SELECT * FROM local_import_jobs WHERE jobId = :jobId LIMIT 1")
     suspend fun getById(jobId: String): LocalImportJobEntity?
 
     @Query("SELECT * FROM local_import_jobs WHERE bookId = :bookId ORDER BY createdAt DESC")
     fun observeForBook(bookId: String): Flow<List<LocalImportJobEntity>>
 
+    @Query("SELECT * FROM local_import_jobs WHERE bookId = :bookId ORDER BY createdAt DESC")
+    suspend fun getForBook(bookId: String): List<LocalImportJobEntity>
+
     @Query("SELECT * FROM local_import_jobs WHERE status IN ('QUEUED', 'COPYING', 'PARSING') ORDER BY createdAt ASC")
     suspend fun getRecoverableJobs(): List<LocalImportJobEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Query("SELECT * FROM local_import_jobs WHERE sourceUri != ''")
+    suspend fun getJobsWithRetainedSource(): List<LocalImportJobEntity>
+
+    @Upsert
     suspend fun upsert(job: LocalImportJobEntity)
 
     @Query("UPDATE local_import_jobs SET sourceUri = :sourceUri, status = :status, stage = :stage, bytesCopied = :bytesCopied, totalBytes = :totalBytes, errorCode = :errorCode, errorMessage = :errorMessage, updatedAt = :updatedAt WHERE jobId = :jobId")
@@ -95,6 +107,12 @@ interface LocalImportJobDao {
         errorMessage: String,
         updatedAt: Long,
     )
+
+    @Query("UPDATE local_import_jobs SET bookId = :bookId WHERE jobId = :jobId")
+    suspend fun updateBookReference(jobId: String, bookId: String)
+
+    @Query("UPDATE local_import_jobs SET sourceUri = '', updatedAt = :updatedAt WHERE jobId = :jobId")
+    suspend fun clearSourceUri(jobId: String, updatedAt: Long)
 
     @Query("DELETE FROM local_import_jobs WHERE bookId = :bookId")
     suspend fun deleteForBook(bookId: String)

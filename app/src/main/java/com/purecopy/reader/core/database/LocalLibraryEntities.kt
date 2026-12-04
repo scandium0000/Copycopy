@@ -8,7 +8,7 @@ import androidx.room.PrimaryKey
 /** Metadata for one imported local book. File contents stay outside Room. */
 @Entity(
     tableName = "local_books",
-    indices = [Index(value = ["sha256"])],
+    indices = [Index(value = ["sha256"], unique = true)],
 )
 data class LocalBookEntity(
     @PrimaryKey val bookId: String,
@@ -122,11 +122,11 @@ data class LocalImportJobEntity(
 data class LocalReadingProgressEntity(
     @PrimaryKey val bookId: String,
     val chapterId: String,
-    /** CHAR_OFFSET for reflowable text, PAGE_INDEX for fixed-page content. */
+    /** ANCHOR_BLOCK for the current reflowable reader, PAGE_INDEX for fixed pages. */
     val positionKind: String,
     /** Canonical source-text offset, not a screen/display-text offset. */
     val charOffset: Int,
-    /** Source-order page index for manga/PDF; ignored when positionKind is CHAR_OFFSET. */
+    /** Source-order page index for fixed-page content; ignored for block-anchored text. */
     val pageIndex: Int,
     val anchorBlockIndex: Int,
     val scrollOffsetPx: Int,
