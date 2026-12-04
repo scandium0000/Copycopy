@@ -1,0 +1,170 @@
+name: Apply reviewed single patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: Existing branch that already contains the base implementation
+        required: true
+        default: local-library-foundation
+        type: string
+      patch_file:
+        description: One patch path under patches/incoming/
+        required: true
+        default: patches/incoming/CopyCopy-A2-Android-xml-runtime-fix.patch
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-single-patch-${{ inputs.target_branch }}
+  cancel-in-progress: false
+
+jobs:
+  apply-and-verify:
+    name: Apply one patch, run checks, then commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Validate workflow inputs
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          PATCH_FILE: ${{ inputs.patch_file }}
+        run: |
+          set -euo pipefail
+          git check-ref-format --branch "$TARGET_BRANCH"
+          case "$PATCH_FILE" in
+            patches/incoming/*.patch) ;;
+            *) echo "ERROR: patch_file must be under patches/incoming/ and end in .patch" >&2; exit 1 ;;
+          esac
+          case "$PATCH_FILE" in
+            *".."*) echo "ERROR: Path traversal is not allowed" >&2; exit 1 ;;
+          esac
+
+      - name: Checkout target branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_branch }}
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android SDK platform and build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate and apply single patch
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          PATCH_FILE: ${{ inputs.patch_file }}
+        run: |
+          set -euo pipefail
+          test "$(git branch --show-current)" = "$TARGET_BRANCH"
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "ERROR: Target branch working tree is not clean." >&2
+            git status --short
+            exit 1
+          fi
+          test -f "$PATCH_FILE" || { echo "ERROR: Patch file not found: $PATCH_FILE" >&2; exit 1; }
+          echo "PATCH_FILE=$PATCH_FILE"
+          sha256sum "$PATCH_FILE"
+          git apply --stat "$PATCH_FILE"
+          git apply --check --verbose "$PATCH_FILE"
+          git apply --verbose "$PATCH_FILE"
+          git diff --check
+
+          changed_files="$(git diff --name-only)"
+          expected_file="app/src/main/java/com/purecopy/reader/data/repository/local/parser/LocalBookParser.kt"
+          if [ "$changed_files" != "$expected_file" ]; then
+            echo "ERROR: This single-patch workflow only permits the LocalBookParser.kt runtime fix." >&2
+            printf '%s\n' "$changed_files" >&2
+            exit 1
+          fi
+          git add -- "$expected_file"
+          git diff --cached --check
+          echo "SINGLE_PATCH_APPLIED=true"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Compile Android instrumentation tests
+        run: ./gradlew compileDebugAndroidTestKotlin --stacktrace
+
+      - name: Run JVM unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Run Android lint
+        run: ./gradlew lintDebug --stacktrace
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Android instrumentation tests on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: ./gradlew connectedDebugAndroidTest --stacktrace
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CopyCopy-single-patch-debug-apk-${{ github.run_number }}
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CopyCopy-single-patch-validation-reports-${{ github.run_number }}
+          path: |
+            app/build/reports/tests/testDebugUnitTest/**
+            app/build/test-results/testDebugUnitTest/**
+            app/build/reports/androidTests/connected/**
+            app/build/outputs/androidTest-results/connected/**
+            app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Commit and push single-patch fix
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(git diff --cached --name-only)" ]; then
+            echo "ERROR: No staged fix remains to commit." >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+users.noreply.github.com"
+          git diff --cached --check
+          git diff --cached --stat
+          git commit -m "fix: handle unsupported Android XInclude configuration"
+          git push origin "HEAD:${TARGET_BRANCH}"
+          echo "SINGLE_PATCH_COMMIT_AND_PUSH=SUCCESS"
