@@ -184,10 +184,16 @@ object ChineseConverter {
 
     private val charMap: Map<Char, Char> by lazy {
         val map = HashMap<Char, Char>(TRADITIONAL_CHARS.length * 2)
-        val count = minOf(TRADITIONAL_CHARS.length, SIMPLIFIED_CHARS.length)
-        for (i in 0 until count) {
+        require(SIMPLIFIED_CHARS.getOrNull(802) == '纮' && SIMPLIFIED_CHARS.getOrNull(1694) == '值') {
+            "Unexpected simplified character table layout"
+        }
+        val alignedSimplifiedChars = SIMPLIFIED_CHARS.removeRange(1694, 1695).removeRange(802, 803)
+        require(TRADITIONAL_CHARS.length == alignedSimplifiedChars.length) {
+            "TRADITIONAL_CHARS and SIMPLIFIED_CHARS must have the same length after alignment"
+        }
+        for (i in TRADITIONAL_CHARS.indices) {
             val t = TRADITIONAL_CHARS[i]
-            val s = SIMPLIFIED_CHARS[i]
+            val s = alignedSimplifiedChars[i]
             if (t != s) map[t] = s
         }
         // High-frequency overrides that require unambiguous traditional->simplified forms
