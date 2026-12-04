@@ -1,0 +1,28 @@
+diff --git a/patches/incoming/CopyCopy-A1-room-v3.patch b/patches/incoming/CopyCopy-A1-room-v3.patch
+--- a/patches/incoming/CopyCopy-A1-room-v3.patch
++++ b/patches/incoming/CopyCopy-A1-room-v3.patch
+@@ -17,7 +17,7 @@
+ index 0000000..6f2ac86
+ --- /dev/null
+ +++ b/app/src/androidTest/java/com/purecopy/reader/core/database/LocalLibraryMigrationTest.kt
+-@@ -0,0 +1,225 @@
++@@ -0,0 +1,226 @@
+ +package com.purecopy.reader.core.database
+ +
+ +import android.content.ContentValues
+@@ -34,4 +34,5 @@
+ +import org.junit.Before
+ +import org.junit.Test
+ +import org.junit.runner.RunWith
+++import kotlinx.coroutines.runBlocking
+ +
+@@ -57,3 +58,3 @@
+ +    @Test
+-+    fun migration2To3PreservesOnlineRowsAndCreatesLocalLibraryTables() {
+++    fun migration2To3PreservesOnlineRowsAndCreatesLocalLibraryTables() = runBlocking {
+ +        val migrated = openVersion3Database()
+@@ -112,3 +113,3 @@
+ +    @Test
+-+    fun deletingLocalBookCascadesToItsLocalRowsOnly() {
+++    fun deletingLocalBookCascadesToItsLocalRowsOnly() = runBlocking {
+ +        val migrated = openVersion3Database()
