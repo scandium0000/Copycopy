@@ -4,6 +4,7 @@ import com.purecopy.reader.core.backup.BackupManager
 import com.purecopy.reader.core.database.BookshelfEntity
 import com.purecopy.reader.domain.model.NovelBlock
 import com.purecopy.reader.feature.reader.novel.NovelPaginator
+import com.purecopy.reader.feature.reader.novel.novelPageVerticalReserveDp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,6 +37,48 @@ class NovelPaginatorAndBackupTest {
 
         val targetIdx = NovelPaginator.findPageIndexForOffset(pages, longPara.length / 2)
         assertTrue(targetIdx in pages.indices)
+    }
+
+
+    @Test
+    fun pageVerticalReserveAccountsForSystemBarsAndFontScale() {
+        assertEquals(130f, novelPageVerticalReserveDp(systemBarsInsetDp = 48f, fontScale = 1f), 0.001f)
+        assertEquals(146f, novelPageVerticalReserveDp(systemBarsInsetDp = 48f, fontScale = 1.5f), 0.001f)
+    }
+
+    @Test
+    fun largerFontScaleProducesMoreConservativePagesWithoutDroppingText() {
+        val text = "天地玄黄宇宙洪荒日月盈昃辰宿列张".repeat(120)
+        val blocks = listOf(NovelBlock.Paragraph(text, 0))
+        val normalPages = NovelPaginator.paginate(
+            blocks = blocks,
+            viewportWidthDp = 360f,
+            viewportHeightDp = 780f,
+            fontSizeSp = 18f,
+            lineHeightMultiplier = 1.65f,
+            paragraphSpacingDp = 12f,
+            horizontalPaddingDp = 20f,
+            fontScale = 1f,
+            reservedVerticalSpaceDp = 130f,
+        )
+        val largeFontPages = NovelPaginator.paginate(
+            blocks = blocks,
+            viewportWidthDp = 360f,
+            viewportHeightDp = 780f,
+            fontSizeSp = 18f,
+            lineHeightMultiplier = 1.65f,
+            paragraphSpacingDp = 12f,
+            horizontalPaddingDp = 20f,
+            fontScale = 1.5f,
+            reservedVerticalSpaceDp = 146f,
+        )
+        val restoredText = largeFontPages
+            .flatMap { it.blocks }
+            .filterIsInstance<NovelBlock.Paragraph>()
+            .joinToString("") { it.text.removePrefix("　　") }
+
+        assertTrue(largeFontPages.size > normalPages.size)
+        assertEquals(text, restoredText)
     }
 
     @Test

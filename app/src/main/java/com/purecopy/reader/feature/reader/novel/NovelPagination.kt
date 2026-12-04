@@ -11,9 +11,8 @@ data class NovelPageSlice(
 
 /**
  * Pure Kotlin deterministic light-novel paginator.
- * Computes exact page slices based on viewport width/height, font size, line height,
- * and paragraph spacing, keeping inline illustrations on dedicated visual pages
- * and preserving the reader's character offset when typography settings change.
+ * Uses conservative text-width estimates and the actual space left after system insets
+ * and page chrome, so a page is less likely to overflow its Compose content viewport.
  */
 object NovelPaginator {
 
@@ -25,13 +24,20 @@ object NovelPaginator {
         lineHeightMultiplier: Float,
         paragraphSpacingDp: Float,
         horizontalPaddingDp: Float,
+        fontScale: Float = 1f,
+        reservedVerticalSpaceDp: Float = 72f,
     ): List<NovelPageSlice> {
         if (blocks.isEmpty()) return emptyList()
 
-        val usableWidth = max(120f, viewportWidthDp - horizontalPaddingDp * 2f)
-        val usableHeight = max(200f, viewportHeightDp - 72f) // reserve header + footer bar
-        val charsPerLine = max(8, (usableWidth / (fontSizeSp * 1.02f)).toInt())
-        val lineHeightDp = fontSizeSp * lineHeightMultiplier
+        val safeFontScale = fontScale.coerceAtLeast(0.5f)
+        val usableWidth = (viewportWidthDp - horizontalPaddingDp * 2f).coerceAtLeast(1f)
+        val fontSizeDp = fontSizeSp * safeFontScale
+        val lineHeightDp = fontSizeDp * lineHeightMultiplier
+        val usableHeight = (viewportHeightDp - reservedVerticalSpaceDp)
+            .coerceAtLeast(lineHeightDp + paragraphSpacingDp)
+
+        // 1.08 leaves room for font fallback and small differences from Compose wrapping.
+        val charsPerLine = max(1, (usableWidth / (fontSizeDp * 1.08f)).toInt())
 
         val pages = mutableListOf<NovelPageSlice>()
         var currentBlocks = mutableListOf<NovelBlock>()
@@ -66,7 +72,13 @@ object NovelPaginator {
                 }
 
                 is NovelBlock.Heading -> {
-                    val headingHeight = lineHeightDp * 2.2f + paragraphSpacingDp
+                    val headingFontSizeDp = (fontSizeSp + 3f) * safeFontScale
+                    val headingCharsPerLine = max(1, (usableWidth / (headingFontSizeDp * 1.08f)).toInt())
+                    val headingLines = max(
+                        1,
+                        (block.title.length + headingCharsPerLine - 1) / headingCharsPerLine,
+                    )
+                    val headingHeight = headingLines * headingFontSizeDp * 1.4f + 12f + paragraphSpacingDp
                     if (currentBlocks.isNotEmpty() && currentHeight + headingHeight > usableHeight) {
                         flushPage()
                     }
@@ -96,7 +108,8 @@ object NovelPaginator {
                             currentHeight += chunkHeight
                             remaining = ""
                         } else {
-                            val remainingHeight = usableHeight - currentHeight
+                            // Reserve the same paragraph gap included by chunkHeight before splitting.
+                            val remainingHeight = usableHeight - currentHeight - paragraphSpacingDp
                             val fitLines = (remainingHeight / lineHeightDp).toInt()
                             if (fitLines <= 0) {
                                 flushPage()
@@ -137,4 +150,14 @@ object NovelPaginator {
         }
         return best
     }
+}
+
+/**
+ * Vertical space occupied outside the paginated text column:
+ * system bars, 12dp top/bottom padding, a 10dp title gap, two 16sp labels,
+ * and a small safety margin for font metrics.
+ */
+internal fun novelPageVerticalReserveDp(systemBarsInsetDp: Float, fontScale: Float): Float {
+    val safeFontScale = fontScale.coerceAtLeast(0.5f)
+    return systemBarsInsetDp.coerceAtLeast(0f) + 24f + 10f + 32f * safeFontScale + 16f
 }

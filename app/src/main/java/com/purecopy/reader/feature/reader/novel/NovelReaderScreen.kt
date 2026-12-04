@@ -19,12 +19,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -84,6 +88,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -353,11 +358,21 @@ fun NovelReaderScreen(
     ) {
         val vpWidthDp = maxWidth.value
         val vpHeightDp = maxHeight.value
+        val fontScale = LocalDensity.current.fontScale
+        val systemBarsInsetDp =
+            WindowInsets.statusBars.asPaddingValues().calculateTopPadding().value +
+                WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().value
+        val reservedVerticalSpaceDp = novelPageVerticalReserveDp(
+            systemBarsInsetDp = systemBarsInsetDp,
+            fontScale = fontScale,
+        )
 
         val pages = remember(
             displayedBlocks,
             vpWidthDp,
             vpHeightDp,
+            fontScale,
+            reservedVerticalSpaceDp,
             settings.novelFontSizeSp,
             settings.novelLineHeightMultiplier,
             settings.novelParagraphSpacingDp,
@@ -371,6 +386,8 @@ fun NovelReaderScreen(
                 lineHeightMultiplier = settings.novelLineHeightMultiplier,
                 paragraphSpacingDp = settings.novelParagraphSpacingDp,
                 horizontalPaddingDp = settings.novelHorizontalPaddingDp,
+                fontScale = fontScale,
+                reservedVerticalSpaceDp = reservedVerticalSpaceDp,
             )
         }
 
