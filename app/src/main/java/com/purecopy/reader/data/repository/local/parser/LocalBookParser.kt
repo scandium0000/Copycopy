@@ -1,5 +1,6 @@
 package com.purecopy.reader.data.repository.local.parser
 
+import android.util.Xml
 import com.purecopy.reader.core.database.LocalAssetEntity
 import com.purecopy.reader.core.database.LocalBookEntity
 import com.purecopy.reader.data.repository.local.LocalBookFormat
@@ -11,8 +12,10 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 import org.w3c.dom.NodeList
 import org.xml.sax.InputSource
+import org.xml.sax.SAXException
 import org.xml.sax.SAXParseException
 import org.xml.sax.helpers.DefaultHandler
+import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -744,29 +747,74 @@ class LocalBookParser(
     }
 
     private fun parseXml(bytes: ByteArray): org.w3c.dom.Document {
-        val factory = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-            // Android's built-in DocumentBuilderFactory throws from setXIncludeAware(),
-            // even when disabling the feature. Other mandatory XML hardening flags below
-            // remain enabled; XInclude is not required by our EPUB/DOCX parsers.
-            runCatching { isXIncludeAware = false }
-            isExpandEntityReferences = false
-            setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
-            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            setFeature("http://xml.org/sax/features/external-general-entities", false)
-            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-            // These JAXP properties are not exposed by every Android parser provider. The
-            // mandatory feature flags above still reject DTDs and disable external entities.
-            runCatching { setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "") }
-            runCatching { setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "") }
+        require(bytes.isNotEmpty()) { "XML 文档为空" }
+        require(bytes.size <= MAX_XML_BYTES) { "XML 文档超过允许的大小限制" }
+
+        val factory = DocumentBuilderFactory.newInstance()
+        val isAndroidXmlProvider = factory.javaClass.name ==
+            "org.apache.harmony.xml.parsers.DocumentBuilderFactoryImpl"
+
+        factory.isNamespaceAware = true
+        // XInclude is not used by EPUB/DOCX parsing and is disabled by default on Android.
+        runCatching { factory.isXIncludeAware = false }
+        runCatching { factory.isExpandEntityReferences = false }
+
+        if (isAndroidXmlProvider) {
+            // Android's JAXP provider does not implement Xerces/JAXP security features.
+            // Preflight with Android's platform pull parser instead: with DOCDECL processing
+            // disabled, nextToken() still reports DOCDECL, allowing us to reject it safely.
+            rejectDoctypeWithAndroidPullParser(bytes)
+        } else {
+            // Keep strict JAXP hardening on providers that implement these standard features.
+            factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false)
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+            runCatching {
+                factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "")
+            }
+            runCatching {
+                factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalSchema", "")
+            }
         }
+
         val builder = factory.newDocumentBuilder()
+        // Defense in depth: never resolve an external resource, even if a provider behaves
+        // unexpectedly. Android's DTD preflight above rejects declarations before this point.
+        builder.setEntityResolver { _, _ ->
+            throw SAXException("External XML entities are not permitted")
+        }
         builder.setErrorHandler(object : DefaultHandler() {
             override fun warning(exception: SAXParseException) = throw exception
             override fun error(exception: SAXParseException) = throw exception
             override fun fatalError(exception: SAXParseException) = throw exception
         })
-        return builder.parse(InputSource(ByteArrayInputStream(bytes)))
+        return try {
+            builder.parse(InputSource(ByteArrayInputStream(bytes)))
+        } catch (error: SAXException) {
+            throw IllegalArgumentException("XML 文档格式无效或包含不支持的 XML 声明", error)
+        }
+    }
+
+    private fun rejectDoctypeWithAndroidPullParser(bytes: ByteArray) {
+        val parser = Xml.newPullParser()
+        try {
+            // Android documents that FEATURE_PROCESS_DOCDECL=false leaves DTDs unprocessed
+            // while nextToken() reports a DOCDECL event. Reject that event before DOM parsing.
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+            parser.setInput(ByteArrayInputStream(bytes), null)
+            while (true) {
+                when (parser.nextToken()) {
+                    XmlPullParser.DOCDECL ->
+                        throw IllegalArgumentException("XML 文档包含不允许的 DOCTYPE/DTD 声明")
+                    XmlPullParser.END_DOCUMENT -> return
+                }
+            }
+        } catch (error: IllegalArgumentException) {
+            throw error
+        } catch (error: Exception) {
+            throw IllegalArgumentException("XML 文档格式无效或包含不支持的实体引用", error)
+        }
     }
 
     private fun normalizeArchiveTarget(baseDirectory: String, rawTarget: String): String {
